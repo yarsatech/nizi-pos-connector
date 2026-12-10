@@ -26,6 +26,7 @@ from device_manager import (
 import secrets
 
 from config import config
+from device_responses import parse_flag_response, parse_idle_config, parse_level_response
 from security import constant_time_compare
 from ota.firmware_api import get_languages, build_update_url, extract_model_code
 
@@ -419,56 +420,23 @@ def api_upload_image():
     return jsonify(result)
 
 
-def _parse_get_idle(response: str) -> dict:
-    result = {}
-    if not response:
-        return result
-    try:
-        parts = response.split(",")
-        for part in parts:
-            if ":" in part:
-                k, v = part.split(":", 1)
-                result[k.strip().lower()] = v.strip()
-            elif "=" in part:
-                k, v = part.split("=", 1)
-                result[k.strip().lower()] = v.strip()
-    except Exception as e:
-        logger.error(f"Error parsing GET_IDLE response {response!r}: {e}")
-    return result
-
-
 @app.route("/api/settings", methods=["GET", "POST"])
 def api_settings():
     if request.method == "GET":
         settings = {}
-        # 1. Volume
-        res_vol = device.get_volume()
-        if res_vol.get("success") and res_vol.get("response"):
-            resp = res_vol["response"]
-            if "**" in resp:
-                try:
-                    settings["volume"] = int(resp.split("**")[1])
-                except ValueError:
-                    pass
-        # 2. Brightness
-        res_bright = device.get_brightness()
-        if res_bright.get("success") and res_bright.get("response"):
-            resp = res_bright["response"]
-            if "**" in resp:
-                try:
-                    settings["brightness"] = int(resp.split("**")[1])
-                except ValueError:
-                    pass
-        # 3. BLE
-        res_ble = device.is_ble_on()
-        if res_ble.get("success") and res_ble.get("response"):
-            settings["ble"] = (res_ble["response"] == "TRUE")
-            
-        # 4. Idle Mode
+        volume = parse_level_response(device.get_volume())
+        if volume is not None:
+            settings["volume"] = volume
+        brightness = parse_level_response(device.get_brightness())
+        if brightness is not None:
+            settings["brightness"] = brightness
+        ble = parse_flag_response(device.is_ble_on())
+        if ble is not None:
+            settings["ble"] = ble
         res_idle = device.get_idle()
         if res_idle.get("success") and res_idle.get("response"):
-            settings["idle_config"] = _parse_get_idle(res_idle["response"])
-            
+            settings["idle_config"] = parse_idle_config(res_idle["response"])
+
         return jsonify({"success": True, "settings": settings})
 
     data = request.get_json(silent=True) or {}
@@ -630,7 +598,7 @@ def api_get_idle():
     """Query the current idle configuration from the device."""
     result = device.get_idle()
     if result.get("success") and result.get("response"):
-        result["idle_config"] = _parse_get_idle(result["response"])
+        result["idle_config"] = parse_idle_config(result["response"])
     return jsonify(result)
 
 

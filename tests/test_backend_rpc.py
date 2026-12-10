@@ -48,6 +48,29 @@ class TestBackendRpc(unittest.TestCase):
         self.assertTrue(res_admin["success"])
         self.mock_device.send_command.assert_called_with("RESET")
 
+    def test_query_device_settings_uses_shared_parser(self):
+        dev = self.mock_device
+        dev.get_volume.return_value = {"success": True, "response": "VOLUME**55"}
+        dev.get_brightness.return_value = {"success": True, "response": "BRIGHTNESS**bad"}
+        dev.is_ble_on.return_value = {"success": True, "response": "TRUE"}
+        dev.get_idle.return_value = {"success": True, "response": "mode=SLEEP,inactivity_ms=45000"}
+        dev.is_ble_pin_changed.return_value = {"success": False, "response": None, "error": "timeout"}
+
+        out = _dispatch(dev, "query_device_settings", {})
+        self.assertEqual(
+            out,
+            {"volume": 55, "ble": True, "idle": {"mode": "SLEEP", "inactivity_ms": "45000"}},
+        )
+
+    def test_upload_image_prepares_jpeg_with_shared_helper(self):
+        with patch("backend_rpc.prepare_device_jpeg", return_value=b"\xff\xd8jpeg") as prep:
+            dev = self.mock_device
+            dev.upload_image.return_value = {"success": True}
+            res = _dispatch(dev, "upload_image", {"path": "/tmp/x.png", "width": 320, "height": 480})
+        self.assertTrue(res["success"])
+        prep.assert_called_once_with("/tmp/x.png", 320, 480)
+        dev.upload_image.assert_called_once_with(b"\xff\xd8jpeg")
+
     def test_auto_connect_and_cors_dispatch(self):
         res = _dispatch(self.mock_device, "set_auto_connect", {"enabled": False})
         self.assertFalse(res["auto_connect"])
