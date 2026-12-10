@@ -180,7 +180,7 @@ struct ConnectorPanelView: View {
                                             .font(.system(size: 11, design: .monospaced))
                                             .foregroundStyle(.secondary)
                                     } else {
-                                        Text(backend.autoConnect ? "Scanning for Nizi POS display…" : "Select serial port to connect")
+                                        Text(backend.autoConnect ? "Scanning for NiziPOS devices…" : "Select serial port to connect")
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(.secondary)
                                     }
@@ -247,7 +247,7 @@ struct ConnectorPanelView: View {
                                 Divider()
                                 HStack(spacing: 8) {
                                     if backend.availablePorts.isEmpty {
-                                        Text("No Nizi devices found")
+                                        Text("No NiziPOS devices found")
                                             .font(.system(size: 12))
                                             .foregroundStyle(.secondary)
                                         Spacer()

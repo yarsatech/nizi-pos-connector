@@ -4,6 +4,7 @@ from PyQt6.QtWidgets import QApplication, QLineEdit
 from PyQt6.QtCore import Qt, QPoint, QEvent
 from PyQt6.QtGui import QWheelEvent, QGuiApplication
 
+from security import CUSTOM_API_KEY_MAX_LEN
 from ui_components import ModernPromptDialog, BleChangePinDialog, CustomApiKeyDialog
 from ui_app import SafeComboBox, SafeSlider
 from theme_support import prefers_light_theme, get_flyout_stylesheet, get_theme_tokens
@@ -292,7 +293,7 @@ class TestCustomApiKeyDialog(unittest.TestCase):
         from PyQt6.QtWidgets import QLineEdit
         dlg = CustomApiKeyDialog()
         self.assertEqual(dlg.key_input.text(), "")
-        self.assertEqual(dlg.key_input.maxLength(), 32)
+        self.assertEqual(dlg.key_input.maxLength(), CUSTOM_API_KEY_MAX_LEN)
         self.assertEqual(dlg.key_input.echoMode(), QLineEdit.EchoMode.Normal)
         self.assertFalse(dlg.is_accepted)
         self.assertTrue(dlg.error_lbl.isHidden())
@@ -314,7 +315,7 @@ class TestCustomApiKeyDialog(unittest.TestCase):
         save_btn.click()
         self.assertFalse(dlg.is_accepted)
         self.assertFalse(dlg.error_lbl.isHidden())
-        self.assertIn("between 16 and 32", dlg.error_lbl.text())
+        self.assertIn("between 16 and 128", dlg.error_lbl.text())
 
         # 3. Purely letters (no digits or symbols)
         dlg.key_input.setText("somelongalphabeticpass")

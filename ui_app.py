@@ -1756,10 +1756,10 @@ class TrayFlyout(QWidget):
         ports = self.device.get_available_ports()
         ch340_ports = [p for p in ports if p["is_ch340"]]
         if not ch340_ports:
-            self.port_dropdown.addItem("No Nizi devices found")
+            self.port_dropdown.addItem("No NiziPOS devices found")
             return
         for p in ch340_ports:
-            label = f"{p['port']} - {p['description']} ({APP_NAME})"
+            label = f"{p['port']} — {p['description']}"
             self.port_dropdown.addItem(label, p["port"])
 
     def _on_mode_segmented_changed(self, index: int):

@@ -29,7 +29,6 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -44,6 +43,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from security import CUSTOM_API_KEY_MAX_LEN, CUSTOM_API_KEY_MIN_LEN
 from theme_support import (
     get_dialog_stylesheet,
     get_progress_dialog_stylesheet,
@@ -501,79 +501,6 @@ class SwiftSegmentedControl(QWidget):
         painter.end()
 
 
-class CompactItemDelegate(QStyledItemDelegate):
-    """Item delegate enforcing consistent compact row height across dropdowns and lists."""
-
-    def __init__(self, row_height: int = 28, parent=None):
-        super().__init__(parent)
-        self._row_height = row_height
-
-    def sizeHint(self, option, index):
-        size = super().sizeHint(option, index)
-        return QSize(size.width(), self._row_height)
-
-
-class DotBadgeLabel(QLabel):
-    """Pill status badge that paints a vertically centered vector indicator dot."""
-
-    def __init__(self, text: str = "", parent=None):
-        super().__init__(text, parent)
-        self._dot_color = QColor("#ef4444")
-
-    def set_dot_color(self, color_hex: str):
-        self._dot_color = QColor(color_hex)
-        self.update()
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self._dot_color)
-        dot_d = 6.0
-        dot_x = 9.0
-        dot_y = (self.height() - dot_d) / 2.0
-        painter.drawEllipse(QRectF(dot_x, dot_y, dot_d, dot_d))
-        painter.end()
-
-
-def elide_middle(text: str, max_chars: int = 30) -> str:
-    """Shorten a long domain or token with middle ellipsis so modal lines stay compact."""
-    cleaned = (text or "").strip()
-    if len(cleaned) <= max_chars or max_chars < 9:
-        return cleaned
-    head = (max_chars - 1) // 2
-    tail = max_chars - 1 - head
-    return f"{cleaned[:head]}…{cleaned[-tail:]}"
-
-
-def center_on_parent_or_screen(widget: QWidget) -> None:
-    """Center a dialog over its visible parent window or the active screen."""
-    widget.adjustSize()
-    parent = widget.parentWidget()
-    if parent is not None and parent.isVisible():
-        target_rect = parent.window().frameGeometry()
-        screen = (
-            QGuiApplication.screenAt(target_rect.center())
-            or QGuiApplication.primaryScreen()
-        )
-    else:
-        screen = (
-            QGuiApplication.screenAt(QCursor.pos())
-            or QGuiApplication.primaryScreen()
-        )
-        target_rect = screen.availableGeometry() if screen is not None else QRect()
-    if screen is not None:
-        avail = screen.availableGeometry()
-        w = widget.width()
-        h = widget.height()
-        x = target_rect.center().x() - w // 2
-        y = target_rect.center().y() - h // 2
-        x = max(avail.left() + 8, min(x, avail.right() - w - 8))
-        y = max(avail.top() + 8, min(y, avail.bottom() - h - 8))
-        widget.move(x, y)
-
-
 class SwiftTabBar(QWidget):
     """
     Single-row 7-column Apple pill tab strip for the Control Panel sections.
@@ -993,7 +920,7 @@ class CustomApiKeyDialog(QDialog):
             f"color:{colors['text_primary']}; font-size: 12pt; font-weight: 700; letter-spacing: -0.2px;"
         )
 
-        info_lbl = QLabel("Enter a 16–32 character secret key.")
+        info_lbl = QLabel(f"Enter a {CUSTOM_API_KEY_MIN_LEN}–{CUSTOM_API_KEY_MAX_LEN} character secret key.")
         info_lbl.setObjectName("infoLabel")
         info_lbl.setWordWrap(True)
         info_lbl.setStyleSheet(f"color:{colors['text_muted']}; font-size: 9pt;")
@@ -1007,7 +934,7 @@ class CustomApiKeyDialog(QDialog):
         input_header = QHBoxLayout()
         lbl_key = QLabel("Secret Key")
         lbl_key.setStyleSheet(f"color:{colors['text_secondary']}; font-size: 8.5pt; font-weight: 600;")
-        self.char_count_lbl = QLabel("0 / 32")
+        self.char_count_lbl = QLabel(f"0 / {CUSTOM_API_KEY_MAX_LEN}")
         self.char_count_lbl.setStyleSheet(
             f"color:{colors['text_muted']}; font-family: {colors['mono_family']}; font-size: 8pt;"
         )
@@ -1017,10 +944,10 @@ class CustomApiKeyDialog(QDialog):
         card_layout.addLayout(input_header)
 
         self.key_input = QLineEdit()
-        self.key_input.setPlaceholderText("Enter custom key (16–32 characters)")
-        self.key_input.setMaxLength(32)
+        self.key_input.setPlaceholderText(f"Enter custom key ({CUSTOM_API_KEY_MIN_LEN}–{CUSTOM_API_KEY_MAX_LEN} characters)")
+        self.key_input.setMaxLength(CUSTOM_API_KEY_MAX_LEN)
         self.key_input.setFixedHeight(34)
-        self.key_input.textChanged.connect(lambda t: self.char_count_lbl.setText(f"{len(t.strip())} / 32"))
+        self.key_input.textChanged.connect(lambda t: self.char_count_lbl.setText(f"{len(t.strip())} / {CUSTOM_API_KEY_MAX_LEN}"))
         card_layout.addWidget(self.key_input)
 
         self.error_lbl = QLabel("")

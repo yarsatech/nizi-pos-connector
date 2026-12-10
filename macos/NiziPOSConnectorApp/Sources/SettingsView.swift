@@ -495,7 +495,7 @@ struct CustomApiKeySheet: View {
                 .font(.system(size: 16, weight: .bold))
                 .tracking(-0.2)
 
-            Text("Enter a 16–32 character secret key.")
+            Text("Enter a 16–128 character secret key.")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
 
@@ -505,12 +505,12 @@ struct CustomApiKeySheet: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text("\(keyText.trimmingCharacters(in: .whitespacesAndNewlines).count) / 32")
+                    Text("\(keyText.trimmingCharacters(in: .whitespacesAndNewlines).count) / 128")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
 
-                TextField("Enter custom key (16–32 characters)", text: $keyText)
+                TextField("Enter custom key (16–128 characters)", text: $keyText)
                     .textFieldStyle(.roundedBorder)
 
                 if let err = errorMsg {

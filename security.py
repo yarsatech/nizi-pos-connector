@@ -8,9 +8,11 @@ import base64
 import ctypes
 import hmac
 import logging
+import math
 import os
 import platform
 import secrets
+from collections import Counter
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -140,8 +142,9 @@ def regenerate_api_key(config_dir: Path) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-import math
-from collections import Counter
+
+CUSTOM_API_KEY_MIN_LEN = 16
+CUSTOM_API_KEY_MAX_LEN = 128
 
 
 def calculate_shannon_entropy(s: str) -> float:
@@ -180,7 +183,8 @@ def _detect_repeating_patterns(s: str) -> bool:
 def validate_custom_api_key(key: str) -> str:
     """
     Algorithmic passkey validation using information theory and pattern arithmetic:
-    - Length: 16 to 32 characters (rejects short/truncated codes).
+    - Length: CUSTOM_API_KEY_MIN_LEN to CUSTOM_API_KEY_MAX_LEN characters. The 128-character
+      ceiling admits existing billing-integration keys entered manually after migration.
     - Character Diversity: Requires a mixture of character types (letters combined with numbers/symbols).
     - Sequential Pattern Analysis: Rejects ascending/descending runs (e.g. '1234', 'abcd') via ASCII delta math.
     - Periodicity Analysis: Rejects cyclical repeating patterns (e.g. 'a1a1a1a1', 'term1term1').
@@ -189,8 +193,10 @@ def validate_custom_api_key(key: str) -> str:
     cleaned = (key or "").strip()
     if not cleaned:
         raise ValueError("API key cannot be empty.")
-    if len(cleaned) < 16 or len(cleaned) > 32:
-        raise ValueError("Must be between 16 and 32 characters.")
+    if not CUSTOM_API_KEY_MIN_LEN <= len(cleaned) <= CUSTOM_API_KEY_MAX_LEN:
+        raise ValueError(
+            f"Must be between {CUSTOM_API_KEY_MIN_LEN} and {CUSTOM_API_KEY_MAX_LEN} characters."
+        )
 
     has_alpha = any(c.isalpha() for c in cleaned)
     has_non_alpha = any(not c.isalpha() for c in cleaned)
@@ -245,6 +251,6 @@ def is_custom_api_key(config_dir: Path) -> bool:
 
 def constant_time_compare(provided: str | None, expected: str | None) -> bool:
     """Timing-safe equality comparison preventing timing side-channel attacks."""
-    if not provided or not expected:
+    if not isinstance(provided, str) or not isinstance(expected, str) or not provided or not expected:
         return False
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
