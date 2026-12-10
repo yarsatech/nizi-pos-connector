@@ -1,6 +1,6 @@
 #!/bin/bash
 # -----------------------------------------------------------------------------
-# NiziPOS macOS Package Builder
+# Nizi POS Connector macOS Package Builder
 # Builds the macOS .app bundle and packages it into a .pkg installer.
 # -----------------------------------------------------------------------------
 
@@ -23,18 +23,21 @@ MAIN_EXE_BASENAME=$(read_config "main_exe_basename")
 APP_NAME="$MAIN_EXE_BASENAME"
 APP_DISPLAY="$APP_FULL_NAME"
 
-# App version can be read from config.json, or passed via parameter ($2 when $1 is dist, or $1)
-APP_VERSION=$(read_config "version")
+# Release version: NIZI_BUILD_VERSION, else the positional argument ($2 after "dist", or $1),
+# else config.json. build.spec stamps it (and NIZI_POS_CONNECTOR_GITHUB_REPO) into the
+# bundled config.json; pkgbuild only accepts the numeric core.
 if [ "$1" = "dist" ] || [ -z "$1" ]; then
-    APP_VERSION="${2:-${APP_VERSION:-1.0.0}}"
+    ARG_VERSION="${2:-}"
 else
-    APP_VERSION="$1"
+    ARG_VERSION="$1"
 fi
-export NIZI_BUILD_VERSION="$APP_VERSION"
+export NIZI_BUILD_VERSION="${NIZI_BUILD_VERSION:-${ARG_VERSION:-$(read_config "version")}}"
+APP_VERSION="$(echo "$NIZI_BUILD_VERSION" | sed -E 's/[^0-9.].*$//; s/\.$//')"
+APP_VERSION="${APP_VERSION:-0.0.0}"
 
 echo "============================================="
 echo " Building macOS Installer for $APP_DISPLAY"
-echo " Version: $APP_VERSION"
+echo " Version: $NIZI_BUILD_VERSION (package $APP_VERSION)"
 echo "============================================="
 
 # --- 2. Setup Virtual Environment & Install Dependencies ---
@@ -82,15 +85,6 @@ for required_file in \
     fi
 done
 
-# Stamp built version into bundled Resources/config.json without mutating repo config.json
-"$PYTHON_BIN" - <<PY
-import json, os
-from pathlib import Path
-cfg_path = Path("$APP_BUNDLE_PATH/Contents/Resources/config.json")
-meta = json.loads(cfg_path.read_text(encoding="utf-8"))
-meta["version"] = os.environ.get("NIZI_CONFIG_VERSION") or "$APP_VERSION"
-cfg_path.write_text(json.dumps(meta, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
-PY
 # --- 4b. Build & Embed Native SwiftUI Frontend ---
 if [ -d "macos/NiziPOSConnectorApp" ]; then
     echo "Building native SwiftUI macOS frontend..."

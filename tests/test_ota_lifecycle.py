@@ -14,15 +14,10 @@ import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from ota.github import (
-    UpdateInfo,
-    download_text,
-    fetch_latest_release_json,
-    load_repo_from_embedded_source,
-    normalize_github_repo,
-    parse_update_info,
-)
+from config import INSTALL_BACKUP_DIR_PREFIX, OTA_TEMP_DIR_NAME
+from ota.github import UpdateInfo, parse_update_info
 from ota.ota_updater import (
+    EXIT_ELEVATION_REFUSED,
     _extract_update_zip,
     _find_app_root,
     _is_install_dir_writable,
@@ -32,7 +27,18 @@ from ota.ota_updater import (
     _terminate_posix_app_processes,
     main as ota_updater_main,
 )
-from ota.update_manager import DownloadWorker, OTALocalCancelled, UpdateManager
+from ota.repository import git_origin_repo, normalize_github_repo
+from ota.service import (
+    OtaService,
+    candidate_binary_names,
+    default_manifest_asset_name,
+    resolve_binary,
+    resolve_ota_target_dir,
+    sha256_file,
+)
+from ota.update_manager import DownloadWorker
+
+_EXE_SUFFIX = ".exe" if sys.platform.startswith("win") else ""
 
 
 class TestOtaLifecycleEngine(unittest.TestCase):
@@ -48,20 +54,55 @@ class TestOtaLifecycleEngine(unittest.TestCase):
     def test_platform_default_manifest_asset_name(self):
         """Platform manifest mapping must accurately match OS targets."""
         with patch("sys.platform", "win32"):
-            self.assertEqual(UpdateManager._default_manifest_asset_name(), "manifest-win.json")
+            self.assertEqual(default_manifest_asset_name(), "manifest-win.json")
         with patch("sys.platform", "linux"):
-            self.assertEqual(UpdateManager._default_manifest_asset_name(), "manifest-linux.json")
+            self.assertEqual(default_manifest_asset_name(), "manifest-linux.json")
         with patch("sys.platform", "darwin"):
-            self.assertEqual(UpdateManager._default_manifest_asset_name(), "manifest-macos.json")
+            self.assertEqual(default_manifest_asset_name(), "manifest-macos.json")
         with patch("sys.platform", "unknown_os"):
-            self.assertIsNone(UpdateManager._default_manifest_asset_name())
+            self.assertIsNone(default_manifest_asset_name())
 
     def test_repo_normalization(self):
         """normalize_github_repo must validate and sanitize repository paths."""
         self.assertEqual(normalize_github_repo("owner/repo"), "owner/repo")
         self.assertEqual(normalize_github_repo("  YarsaTech/Nizi-POS-Connector  "), "YarsaTech/Nizi-POS-Connector")
+        self.assertEqual(normalize_github_repo("https://github.com/alphaseneca/nizi-pos-connector.git"), "alphaseneca/nizi-pos-connector")
+        self.assertEqual(normalize_github_repo("git@github.com:yarsatech/nizi-pos-connector.git"), "yarsatech/nizi-pos-connector")
         self.assertIsNone(normalize_github_repo("invalid_format_no_slash"))
         self.assertIsNone(normalize_github_repo(""))
+        self.assertIsNone(normalize_github_repo(None))
+
+    def test_git_origin_repo_resolution(self):
+        """Fork and upstream clones resolve their own repository from remote.origin.url."""
+        completed = MagicMock(returncode=0, stdout="https://github.com/alphaseneca/nizi-pos-connector.git\n")
+        with patch("ota.repository.subprocess.run", return_value=completed):
+            self.assertEqual(git_origin_repo(), "alphaseneca/nizi-pos-connector")
+        with patch("ota.repository.subprocess.run", return_value=MagicMock(returncode=1, stdout="")):
+            self.assertIsNone(git_origin_repo())
+        with patch("ota.repository.subprocess.run", side_effect=FileNotFoundError("git")):
+            self.assertIsNone(git_origin_repo())
+
+    def test_parse_update_info_rejects_invalid_digest_and_plain_http(self):
+        """Manifests must carry a 64-hex SHA-256 digest and an HTTPS archive URL."""
+        release = {"assets": [{"name": "manifest-win.json", "browser_download_url": "https://e.com/m.json"}]}
+        for manifest in (
+            {"version": "9.0.0", "sha256": "not-a-digest", "zip_url": "https://e.com/u.zip"},
+            {"version": "9.0.0", "sha256": "a" * 64, "zip_url": "http://e.com/u.zip"},
+            ["not", "an", "object"],
+        ):
+            with patch("ota.github.download_text", return_value=json.dumps(manifest)):
+                self.assertIsNone(
+                    parse_update_info(release, current_version="1.0.0", manifest_asset_name="manifest-win.json")
+                )
+
+    def test_parse_update_info_ignores_prerelease_of_installed_version(self):
+        """A pre-release manifest never supersedes its own final release."""
+        release = {"assets": [{"name": "manifest-win.json", "browser_download_url": "https://e.com/m.json"}]}
+        manifest = {"version": "2.3.0-rc1", "sha256": "a" * 64, "zip_url": "https://e.com/u.zip"}
+        with patch("ota.github.download_text", return_value=json.dumps(manifest)):
+            self.assertIsNone(
+                parse_update_info(release, current_version="2.3.0", manifest_asset_name="manifest-win.json")
+            )
 
     def test_parse_update_info_valid_manifest(self):
         """parse_update_info must extract SHA-256 and target zip URL when newer release exists."""
@@ -131,21 +172,15 @@ class TestOtaLifecycleEngine(unittest.TestCase):
 
     def test_sha256_verification_integrity(self):
         """SHA-256 verification must detect bit flips and payload tampering."""
-        manager = UpdateManager(
-            github_repo="yarsatech/nizi-pos-connector",
-            current_version="1.0.0",
-            config_dir=self.config_dir,
-        )
-
         dummy_file = self.config_dir / "test_package.zip"
         dummy_file.write_bytes(b"VALID_BINARY_PAYLOAD_CONTENT_BYTES")
 
         valid_sha = hashlib.sha256(b"VALID_BINARY_PAYLOAD_CONTENT_BYTES").hexdigest()
-        self.assertEqual(manager._sha256_file(dummy_file), valid_sha)
+        self.assertEqual(sha256_file(dummy_file), valid_sha)
 
         # Tampered content
         dummy_file.write_bytes(b"TAMPERED_MALICIOUS_PAYLOAD_BYTES")
-        self.assertNotEqual(manager._sha256_file(dummy_file), valid_sha)
+        self.assertNotEqual(sha256_file(dummy_file), valid_sha)
 
     def test_zip_slip_vulnerability_defense(self):
         """Zip Slip directory traversal attacks must be intercepted and rejected."""
@@ -157,14 +192,11 @@ class TestOtaLifecycleEngine(unittest.TestCase):
         with zipfile.ZipFile(malicious_zip, "w") as zf:
             zf.writestr("../../evil.sh", "#!/bin/bash\nrm -rf /")
 
-        with zipfile.ZipFile(malicious_zip, "r") as zf:
-            extract_root_abs = os.path.abspath(str(extract_root))
+        with patch("ota.ota_updater.sys.platform", "linux"):
             with self.assertRaises(RuntimeError) as ctx:
-                for member in zf.infolist():
-                    member_target = os.path.abspath(os.path.join(str(extract_root), member.filename))
-                    if not member_target.startswith(extract_root_abs + os.sep) and member_target != extract_root_abs:
-                        raise RuntimeError(f"Zip slip security violation: {member.filename} resolves outside destination")
-            self.assertIn("Zip slip security violation", str(ctx.exception))
+                _extract_update_zip(str(malicious_zip), str(extract_root))
+        self.assertIn("Zip slip security violation", str(ctx.exception))
+        self.assertFalse((self.config_dir / "evil.sh").exists())
 
     def test_binary_resolution_multiplatform(self):
         """Main binary and updater binary paths must resolve across Windows, macOS, and Linux."""
@@ -175,12 +207,9 @@ class TestOtaLifecycleEngine(unittest.TestCase):
         win_exe = test_dir / "NiziPOSConnector.exe"
         win_exe.touch()
         with patch("sys.platform", "win32"):
-            candidates = UpdateManager._candidate_binary_names("NiziPOSConnector")
+            candidates = candidate_binary_names("NiziPOSConnector")
             self.assertIn("NiziPOSConnector.exe", candidates)
-            resolved = UpdateManager(
-                github_repo="test/repo", current_version="1.0", config_dir=self.config_dir
-            )._resolve_binary_path(test_dir, "NiziPOSConnector")
-            self.assertEqual(resolved, win_exe)
+            self.assertEqual(resolve_binary(test_dir, "NiziPOSConnector"), win_exe)
 
         # 2. Darwin resolution
         mac_bundle = test_dir / "NiziPOSConnector.app" / "Contents" / "MacOS"
@@ -192,19 +221,21 @@ class TestOtaLifecycleEngine(unittest.TestCase):
             self.assertIsNotNone(resolved_mac)
             self.assertTrue(resolved_mac.endswith("NiziPOSConnector"))
 
-            target_dir = UpdateManager._resolve_ota_target_dir(mac_bundle)
+            target_dir = resolve_ota_target_dir(mac_bundle)
             self.assertEqual(target_dir, test_dir / "NiziPOSConnector.app")
 
             bundle_root = _find_app_root(str(test_dir), target_dir=str(target_dir))
             self.assertEqual(Path(bundle_root), test_dir / "NiziPOSConnector.app")
 
         with patch("sys.platform", "linux"):
-            self.assertEqual(UpdateManager._resolve_ota_target_dir(test_dir), test_dir)
+            self.assertEqual(resolve_ota_target_dir(test_dir), test_dir)
 
     def test_download_worker_cancellation(self):
         """DownloadWorker must abort immediately when user cancels."""
-        dest_file = self.config_dir / "download.zip"
-        worker = DownloadWorker("https://dummy.url/file.zip", dest_file, 10)
+        service = OtaService(github_repo="o/r", current_version="1.0.0", config_dir=self.config_dir)
+        info = UpdateInfo("2.0.0", "https://dummy.url/file.zip", "a" * 64)
+        worker = DownloadWorker(service, info)
+        self.assertFalse(worker.is_cancelled)
         worker.cancel()
         self.assertTrue(worker.is_cancelled)
 
@@ -328,6 +359,154 @@ class TestOtaLifecycleEngine(unittest.TestCase):
         with patch("ota.ota_updater.sys.platform", "linux"):
             self.assertTrue(_preserve_installed_entry("ota-updater", "ota-updater", False))
             self.assertFalse(_preserve_installed_entry("unins000.exe", "ota-updater", False))
+
+
+
+class TestOtaUpdaterProcess(unittest.TestCase):
+    """In-place upgrade engine: state preservation, privilege boundaries, rollback, cleanup."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.target = self.root / "NiziPOSConnector"
+        (self.target / "_internal").mkdir(parents=True)
+        (self.target / f"NiziPOSConnector{_EXE_SUFFIX}").write_bytes(b"OLD_MAIN")
+        (self.target / "_internal" / "old_only.txt").write_text("stale", encoding="utf-8")
+        (self.target / f"ota-updater{_EXE_SUFFIX}").write_bytes(b"INSTALLED_UPDATER")
+        (self.target / "unins000.exe").write_bytes(b"INNO_UNINSTALLER")
+        (self.target / "unins000.dat").write_bytes(b"INNO_UNINSTALL_LOG")
+
+        # Per-user state lives in user_config_dir, outside the install directory.
+        self.user_dir = self.root / "user_config"
+        self.user_dir.mkdir()
+        (self.user_dir / "config.json").write_text('{"cors_mode":"allowlist"}', encoding="utf-8")
+        (self.user_dir / "api_key.protected").write_bytes(b"\x01DPAPI-PROTECTED-KEY\x02")
+
+        self.download_dir = Path(tempfile.mkdtemp(prefix=f"{OTA_TEMP_DIR_NAME}_"))
+        self.zip_path = self.download_dir / "update_2.3.0.zip"
+        with zipfile.ZipFile(self.zip_path, "w") as zf:
+            zf.writestr(f"NiziPOSConnector{_EXE_SUFFIX}", b"NEW_MAIN")
+            zf.writestr("_internal/new_only.txt", "fresh")
+
+    def tearDown(self):
+        self._td.cleanup()
+        if self.download_dir.exists():
+            import shutil
+            shutil.rmtree(self.download_dir, ignore_errors=True)
+
+    def _argv(self, *extra):
+        return [
+            "ota-updater",
+            "--target-dir", str(self.target),
+            "--update-zip", str(self.zip_path),
+            "--log-file", str(self.user_dir / "ota.log"),
+            "--new-version", "2.3.0",
+            *extra,
+        ]
+
+    def _run(self, *extra, **patches):
+        defaults = {
+            "_terminate_running_app": MagicMock(),
+            "_restart_app": MagicMock(),
+            "_update_windows_registry_version": MagicMock(),
+            "_show_error_box": MagicMock(),
+            # Avoid a process-wide FileHandler holding the temp log open on Windows.
+            "_configure_logger": MagicMock(),
+        }
+        defaults.update(patches)
+        ctx = [patch(f"ota.ota_updater.{name}", mock) for name, mock in defaults.items()]
+        ctx.append(patch.object(sys, "argv", self._argv(*extra)))
+        ctx.append(patch.object(sys, "executable", str(self.target / f"ota-updater{_EXE_SUFFIX}")))
+        for c in ctx:
+            c.start()
+        try:
+            rc = ota_updater_main()
+        finally:
+            for c in reversed(ctx):
+                c.stop()
+        return rc, defaults
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
+    def test_ota_upgrade_preserves_user_config_and_protected_api_key(self):
+        user_before = {p.name: p.read_bytes() for p in self.user_dir.iterdir()}
+        rc, mocks = self._run()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual((self.target / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"NEW_MAIN")
+        self.assertTrue((self.target / "_internal" / "new_only.txt").exists())
+        self.assertFalse((self.target / "_internal" / "old_only.txt").exists())
+        # Running updater and Inno Setup uninstaller survive byte-identical.
+        self.assertEqual((self.target / f"ota-updater{_EXE_SUFFIX}").read_bytes(), b"INSTALLED_UPDATER")
+        self.assertEqual((self.target / "unins000.exe").read_bytes(), b"INNO_UNINSTALLER")
+        self.assertEqual((self.target / "unins000.dat").read_bytes(), b"INNO_UNINSTALL_LOG")
+        # Per-user configuration and the protected API key are untouched.
+        for name, data in user_before.items():
+            if name != "ota.log":
+                self.assertEqual((self.user_dir / name).read_bytes(), data)
+        mocks["_restart_app"].assert_called_once()
+        # The download staging directory is removed once consumed.
+        self.assertFalse(self.download_dir.exists())
+
+    def test_elevated_invocation_never_relaunches(self):
+        apply = MagicMock(return_value=0)
+        rc, mocks = self._run("--elevated", _apply_update=apply)
+        self.assertEqual(rc, 0)
+        apply.assert_called_once()
+        mocks["_restart_app"].assert_not_called()
+
+    def test_privileged_install_relaunches_as_invoking_user(self):
+        elevate = MagicMock(return_value=0)
+        launch = MagicMock()
+        rc, _ = self._run(
+            _is_install_dir_writable=MagicMock(return_value=False),
+            _relaunch_elevated=elevate,
+            _launch_installed_app=launch,
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("--elevated", elevate.call_args[0][0])
+        launch.assert_called_once()
+
+    def test_refused_elevation_reports_and_restores_service(self):
+        launch = MagicMock()
+        rc, mocks = self._run(
+            _is_install_dir_writable=MagicMock(return_value=False),
+            _relaunch_elevated=MagicMock(return_value=EXIT_ELEVATION_REFUSED),
+            _launch_installed_app=launch,
+        )
+        self.assertEqual(rc, EXIT_ELEVATION_REFUSED)
+        mocks["_show_error_box"].assert_called_once()
+        launch.assert_called_once()
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
+    def test_failed_install_rolls_back_previous_version(self):
+        rc, _ = self._run(_copy_entry_preserving_symlinks=MagicMock(side_effect=OSError("disk full")))
+        self.assertEqual(rc, 1)
+        self.assertEqual((self.target / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"OLD_MAIN")
+        self.assertTrue((self.target / "_internal" / "old_only.txt").exists())
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
+    def test_failed_rollback_preserves_backup(self):
+        created = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def tracking_mkdtemp(*args, **kwargs):
+            path = real_mkdtemp(*args, **kwargs)
+            created.append(path)
+            return path
+
+        with patch("ota.ota_updater.tempfile.mkdtemp", side_effect=tracking_mkdtemp):
+            rc, _ = self._run(
+                _copy_entry_preserving_symlinks=MagicMock(side_effect=OSError("disk full")),
+                _restore_backup=MagicMock(side_effect=OSError("locked")),
+            )
+        self.assertEqual(rc, 1)
+        backups = [Path(p) for p in created if Path(p).name.startswith(INSTALL_BACKUP_DIR_PREFIX)]
+        self.assertEqual(len(backups), 1)
+        try:
+            self.assertEqual((backups[0] / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"OLD_MAIN")
+        finally:
+            import shutil
+            shutil.rmtree(backups[0], ignore_errors=True)
 
 
 if __name__ == "__main__":

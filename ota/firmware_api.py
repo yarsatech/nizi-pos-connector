@@ -15,6 +15,8 @@ import urllib.error
 import json
 from typing import Optional
 
+from ota.versioning import is_newer
+
 logger = logging.getLogger(__name__)
 
 _BASE_URL = (
@@ -65,25 +67,6 @@ def _strip_firmware_prefix(version: str) -> str:
     if not match:
         return version
     return version[match.start():]
-
-
-def _parse_version_tuple(v: str) -> tuple[int, ...]:
-    """Parse a clean version string like '1.2.0' into a comparable tuple."""
-    v = (v or "").strip().lstrip("vV")
-    v = re.sub(r"[^0-9.]", "", v)
-    parts = [p for p in v.split(".") if p]
-    nums: list[int] = []
-    for p in parts:
-        try:
-            nums.append(int(p))
-        except ValueError:
-            nums.append(0)
-    return tuple(nums)
-
-
-def _is_newer(latest: str, current: str) -> bool:
-    """Return True if *latest* version is strictly newer than *current*."""
-    return _parse_version_tuple(latest) > _parse_version_tuple(current)
 
 
 # ── API client ───────────────────────────────────────────────────────────────
@@ -240,7 +223,7 @@ def check_update_available(
         return result
 
     installed_clean = _strip_firmware_prefix(installed_version or "")
-    result["update_available"] = _is_newer(latest_clean, installed_clean)
+    result["update_available"] = is_newer(latest_clean, installed_clean)
 
     logger.info(
         f"Firmware check [{model}]: installed={installed_clean!r} "

@@ -89,9 +89,15 @@ class TestInstallUninstallIntegrity(unittest.TestCase):
         self.assertIn("OutputDir=dist", content)
         self.assertIn("OutputBaseFilename=NiziPOSConnector-Installer", content)
 
-        # 4. In-place upgrade cleanup ([InstallDelete])
-        self.assertIn("[InstallDelete]", content)
-        self.assertIn('{app}\\*', content)
+        # 4. In-place upgrade cleanup ([InstallDelete]) is scoped to {app} on a fixed path
+        self.assertIn("DisableDirPage=yes", content)
+        install_delete = content.split("[InstallDelete]", 1)[1].split("\n[", 1)[0]
+        self.assertIn('{app}\\*', install_delete)
+        self.assertNotIn("{localappdata}", install_delete)
+        self.assertNotIn("{userappdata}", install_delete)
+
+        # 4b. The standalone uninstaller ships with the application
+        self.assertIn('Source: "uninstall_windows.ps1"; DestDir: "{app}"', content)
 
         # 5. Uninstallation cleanup of data and encrypted credential store
         self.assertIn("[UninstallDelete]", content)

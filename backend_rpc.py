@@ -8,33 +8,35 @@ serial verbs that remain blocked on the HTTP/WebSocket API).
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
-import os
-import shutil
 import sys
-import tempfile
 import threading
-from pathlib import Path
 from typing import Any
 
-from config import (
-    APP_NAME,
-    APP_VERSION,
-    MAIN_EXE_BASENAME,
-    OTA_HTTP_USER_AGENT,
-    OTA_TEMP_DIR_NAME,
-    UPDATER_EXE_BASENAME,
-    config,
-)
+from config import APP_NAME, APP_VERSION, config
 from device_manager import compress_jpeg_for_device, validate_serial_frame
 from ota.firmware_api import build_update_url, extract_model_code, get_languages
-from ota.update_manager import UpdateManager
+from ota.service import OtaService
 from web_server import get_device_manager, start_server_thread
 
 logger = logging.getLogger("nizi_pos_connector.backend_rpc")
 _STDOUT_LOCK = threading.Lock()
+_OTA_LOCK = threading.Lock()
+_OTA_SERVICE: OtaService | None = None
+
+
+def _ota_service() -> OtaService:
+    """Process-wide OTA pipeline; ``install_ota`` only installs what ``check_ota`` resolved."""
+    global _OTA_SERVICE
+    with _OTA_LOCK:
+        if _OTA_SERVICE is None:
+            _OTA_SERVICE = OtaService(
+                github_repo=config.github_repo,
+                current_version=APP_VERSION,
+                config_dir=config.config_dir,
+            )
+        return _OTA_SERVICE
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -230,73 +232,28 @@ def _dispatch(device, method: str, params: dict[str, Any]) -> Any:
         return {"text": "".join(lines[-n:])}
 
     if method == "check_ota":
-        from ota.github import normalize_github_repo
-
-        repo = normalize_github_repo(getattr(config, "github_repo", "") or "") or ""
-        updater = UpdateManager(
-            github_repo=repo,
-            current_version=APP_VERSION,
-            config_dir=config.config_dir,
-        )
-        updater._write_log(f"[startup_check] current_version={APP_VERSION!r} github_repo={repo!r}")
-        info = updater._get_update_info()
+        info = _ota_service().check()
         if not info:
             return {"update_available": False, "current_version": APP_VERSION}
         return {
             "update_available": True,
             "current_version": APP_VERSION,
             "latest_version": info.latest_version,
-            "zip_url": info.zip_url,
-            "sha256": info.sha256,
         }
 
     if method == "install_ota":
-        import requests
-
-        zip_url = str(params["zip_url"])
-        expected_sha = str(params["sha256"])
-        latest_version = str(params["latest_version"])
-        staging_dir = tempfile.mkdtemp(prefix=f"{OTA_TEMP_DIR_NAME}_")
-        zip_path = Path(staging_dir) / f"update_{latest_version}.zip"
-
-        headers = {"User-Agent": OTA_HTTP_USER_AGENT}
-        written = 0
-        with requests.get(zip_url, headers=headers, stream=True, timeout=(10, 180)) as r:
-            r.raise_for_status()
-            total = int(r.headers.get("Content-Length") or 0)
-            with open(zip_path, "wb") as f:
-                for chunk in r.iter_content(chunk_size=65536):
-                    if not chunk:
-                        continue
-                    f.write(chunk)
-                    written += len(chunk)
-                    _emit({"event": "ota_progress", "data": {"written": written, "total": total}})
-
-        h = hashlib.sha256()
-        with open(zip_path, "rb") as f:
-            for block in iter(lambda: f.read(1024 * 1024), b""):
-                h.update(block)
-        if h.hexdigest().lower() != expected_sha.lower():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            raise RuntimeError("OTA download verification failed (SHA-256 mismatch).")
-
-        installed_dir = Path(os.path.dirname(sys.executable))
-        updater_exe = installed_dir / UPDATER_EXE_BASENAME
-        main_exe = installed_dir / MAIN_EXE_BASENAME
-        if not updater_exe.exists() or not main_exe.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            raise RuntimeError("OTA updater or main executable not found inside app bundle.")
-
-        UpdateManager.launch_ota_updater(
-            updater_exe=updater_exe,
-            main_exe=main_exe,
-            installed_dir=installed_dir,
-            staging_dir=staging_dir,
-            zip_path=zip_path,
-            log_file=config.config_dir / "ota.log",
-            new_version=latest_version,
+        service = _ota_service()
+        info = service.pending
+        if info is None:
+            raise RuntimeError("No verified update is pending; run check_ota first.")
+        staged = service.download(
+            info,
+            on_progress=lambda written, total: _emit(
+                {"event": "ota_progress", "data": {"written": written, "total": total}}
+            ),
         )
-        return {"launched": True}
+        service.install(staged)
+        return {"launched": True, "latest_version": info.latest_version}
 
     raise ValueError(f"Unknown RPC method: {method}")
 

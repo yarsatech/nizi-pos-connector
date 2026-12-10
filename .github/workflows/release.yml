@@ -1,0 +1,337 @@
+name: Release
+
+# One pipeline for all platforms. A tag push builds Windows, Linux and macOS, then a single
+# publish job creates the GitHub Release as a draft, uploads OTA archives and installers
+# before the OTA manifests, and publishes only when every platform succeeded. Clients poll
+# /releases/latest, so a release never becomes visible with a missing platform manifest.
+#
+# workflow_dispatch runs build and verify only (artifacts attached to the run, no release),
+# which is how forks exercise the OTA packaging without publishing.
+#
+# The OTA repository is the repository running the workflow (github.repository), so fork
+# and upstream releases each point their clients at themselves.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer for this build-only run (e.g. 2.2.0-dev.1). Defaults to 0.0.0-dev.<run>."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.14"
+
+jobs:
+  metadata:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      numeric: ${{ steps.meta.outputs.numeric }}
+      publish: ${{ steps.meta.outputs.publish }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - id: meta
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [[ "$REF" == refs/tags/v* ]]; then
+            VERSION="${REF_NAME#v}"
+            PUBLISH=true
+          else
+            VERSION="${INPUT_VERSION:-0.0.0-dev.${RUN_NUMBER}}"
+            PUBLISH=false
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Version '$VERSION' is not SemVer (MAJOR.MINOR.PATCH[-PRERELEASE])."
+            exit 1
+          fi
+          NUMERIC="${VERSION%%-*}"
+          PRERELEASE=false
+          [[ "$VERSION" == *-* ]] && PRERELEASE=true
+          {
+            echo "version=$VERSION"
+            echo "numeric=$NUMERIC"
+            echo "publish=$PUBLISH"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Version $VERSION (numeric $NUMERIC), publish=$PUBLISH, prerelease=$PRERELEASE"
+
+  build-windows:
+    name: Build Windows
+    needs: metadata
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.metadata.outputs.version }}
+      NIZI_BUILD_VERSION: ${{ needs.metadata.outputs.version }}
+      NIZI_POS_CONNECTOR_GITHUB_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+      - name: Build with PyInstaller (main app + ota-updater)
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force dist, build -ErrorAction SilentlyContinue
+          pyinstaller build.spec
+
+      - name: Create OTA archive and manifest
+        shell: pwsh
+        run: |
+          $zipName = "NiziPOSConnector-win-ota-$env:VERSION.zip"
+          $staging = Join-Path $env:RUNNER_TEMP "nizi_pos_ota_staging"
+          Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item -Path "dist\NiziPOSConnector\*" -Destination $staging -Recurse -Force
+          # The installed ota-updater.exe performs the swap and is preserved in place.
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $staging "ota-updater.exe")
+          Compress-Archive -Path (Join-Path $staging "*") -DestinationPath $zipName -Force
+
+          $sha = (Get-FileHash -Algorithm SHA256 $zipName).Hash.ToLower()
+          [ordered]@{ version = $env:VERSION; sha256 = $sha; zip_asset_name = $zipName } |
+            ConvertTo-Json -Compress | Set-Content "manifest-win.json" -Encoding utf8NoBOM
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\iscc.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "iscc"
+          }
+          & $iscc "/DAppVer=$env:VERSION" "/DAppArch=x64" "win_setup.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed (exit $LASTEXITCODE)" }
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-windows
+          if-no-files-found: error
+          path: |
+            dist/NiziPOSConnector-Installer-*.exe
+            NiziPOSConnector-win-ota-*.zip
+            manifest-win.json
+
+  build-linux:
+    name: Build Linux
+    needs: metadata
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.metadata.outputs.version }}
+      NIZI_BUILD_VERSION: ${{ needs.metadata.outputs.version }}
+      NIZI_POS_CONNECTOR_GITHUB_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            binutils imagemagick dpkg-dev rpm zstd \
+            libegl1 libxkbcommon0 libfontconfig1 fonts-dejavu-core libdbus-1-3 libgl1 libxcb-cursor0
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+      - name: Build with PyInstaller (main app + ota-updater)
+        run: |
+          rm -rf dist build
+          pyinstaller build.spec
+
+      - name: Build Linux packages (.deb, .rpm, .pkg.tar.zst)
+        run: |
+          chmod +x build_linux.sh
+          APP_VERSION="$VERSION" ./build_linux.sh all
+
+      - name: Create OTA archive and manifest
+        run: |
+          ZIP_NAME="NiziPOSConnector-linux-ota-${VERSION}.zip"
+          STAGING="${RUNNER_TEMP}/nizi_pos_ota_staging"
+          rm -rf "$STAGING" && mkdir -p "$STAGING"
+          cp -a dist/NiziPOSConnector/. "$STAGING"/
+          rm -f "$STAGING/ota-updater"
+          # Symlinks are stored dereferenced: the updater extracts with zipfile, which restores
+          # POSIX modes but cannot recreate links.
+          (cd "$STAGING" && zip -qr -X "$GITHUB_WORKSPACE/$ZIP_NAME" .)
+          SHA="$(sha256sum "$ZIP_NAME" | cut -d' ' -f1)"
+          printf '{"version":"%s","sha256":"%s","zip_asset_name":"%s"}' \
+            "$VERSION" "$SHA" "$ZIP_NAME" > manifest-linux.json
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-linux
+          if-no-files-found: error
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
+            NiziPOSConnector-linux-ota-*.zip
+            manifest-linux.json
+
+  build-macos:
+    name: Build macOS
+    needs: metadata
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.metadata.outputs.version }}
+      PKG_VERSION: ${{ needs.metadata.outputs.numeric }}
+      NIZI_BUILD_VERSION: ${{ needs.metadata.outputs.version }}
+      NIZI_POS_CONNECTOR_GITHUB_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+      - name: Build macOS installer (.pkg)
+        run: |
+          chmod +x build_mac.sh
+          ./build_mac.sh dist "$PKG_VERSION"
+
+      - name: Verify bundle, installer and frozen startup
+        run: |
+          PKG_PATH="dist/NiziPOSConnector-Installer-${PKG_VERSION}-macOS.pkg"
+          test -f "$PKG_PATH"
+          pkgutil --payload-files "$PKG_PATH" | grep -q "Applications/NiziPOSConnector.app/Contents/MacOS/NiziPOSConnector"
+          pkgutil --payload-files "$PKG_PATH" | grep -q "Applications/NiziPOSConnector.app/Contents/MacOS/nizi-pos-backend"
+          pkgutil --payload-files "$PKG_PATH" | grep -q "Applications/NiziPOSConnector.app/Contents/MacOS/ota-updater"
+
+          BUNDLE_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" dist/NiziPOSConnector.app/Contents/Info.plist)
+          test "$BUNDLE_VER" = "$PKG_VERSION"
+
+          export HOME="${RUNNER_TEMP}/smoke_home"
+          mkdir -p "$HOME"
+          dist/NiziPOSConnector.app/Contents/MacOS/NiziPOSConnector > "${RUNNER_TEMP}/smoke.log" 2>&1 &
+          APP_PID=$!
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:9121/ >/dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:9121/ >/dev/null
+          sleep 3   # allow the startup OTA check to record its resolution
+          kill "$APP_PID" 2>/dev/null || true
+          wait "$APP_PID" 2>/dev/null || true
+
+          OTA_LOG="$HOME/Library/Application Support/Nizi POS Connector/ota.log"
+          cat "$OTA_LOG"
+          grep -q "current_version='${VERSION}'" "$OTA_LOG"
+          grep -q "github_repo='${NIZI_POS_CONNECTOR_GITHUB_REPO}'" "$OTA_LOG"
+
+      - name: Create OTA archive and manifest
+        run: |
+          ZIP_NAME="NiziPOSConnector-macos-ota-${VERSION}.zip"
+          STAGING="${RUNNER_TEMP}/nizi_pos_ota_staging"
+          rm -rf "$STAGING" && mkdir -p "$STAGING"
+          ditto dist/NiziPOSConnector.app "$STAGING/NiziPOSConnector.app"
+          # The installed ota-updater performs the swap and is carried forward by it.
+          rm -f "$STAGING/NiziPOSConnector.app/Contents/MacOS/ota-updater"
+          ditto -c -k --sequesterRsrc --keepParent "$STAGING/NiziPOSConnector.app" "$ZIP_NAME"
+          SHA="$(shasum -a 256 "$ZIP_NAME" | cut -d' ' -f1)"
+          printf '{"version":"%s","sha256":"%s","zip_asset_name":"%s"}' \
+            "$VERSION" "$SHA" "$ZIP_NAME" > manifest-macos.json
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-macos
+          if-no-files-found: error
+          path: |
+            dist/NiziPOSConnector-Installer-*-macOS.pkg
+            NiziPOSConnector-macos-ota-*.zip
+            manifest-macos.json
+
+  publish:
+    name: Publish release
+    needs: [metadata, build-windows, build-linux, build-macos]
+    if: needs.metadata.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.metadata.outputs.version }}
+      PRERELEASE: ${{ needs.metadata.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: release-*
+          path: assets
+          merge-multiple: true
+
+      - name: Verify manifests match archives
+        run: |
+          cd assets
+          for os in win linux macos; do
+            zip_name=$(python3 -c "import json;print(json.load(open('manifest-$os.json'))['zip_asset_name'])")
+            expected=$(python3 -c "import json;print(json.load(open('manifest-$os.json'))['sha256'])")
+            actual=$(find . -name "$zip_name" -exec sha256sum {} \; | cut -d' ' -f1)
+            test -n "$actual" && test "$actual" = "$expected" || { echo "::error::$os manifest/archive mismatch"; exit 1; }
+          done
+
+      - name: Create draft release
+        run: |
+          FLAGS=(--draft --verify-tag --title "Nizi POS Connector $TAG" --generate-notes)
+          [ "$PRERELEASE" = "true" ] && FLAGS+=(--prerelease)
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" "${FLAGS[@]}"
+
+      - name: Upload archives and installers, then manifests
+        run: |
+          find assets -type f ! -name 'manifest-*.json' -print0 | xargs -0 gh release upload "$TAG" --clobber
+          gh release upload "$TAG" assets/manifest-*.json --clobber
+
+      - name: Publish release
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi

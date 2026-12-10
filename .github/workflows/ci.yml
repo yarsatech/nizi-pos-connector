@@ -44,7 +44,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            libegl1 libxkbcommon0 libfontconfig1 fonts-dejavu-core libdbus-1-3 libgl1 libxcb-cursor0 || true
+            libegl1 libxkbcommon0 libfontconfig1 fonts-dejavu-core libdbus-1-3 libgl1 libxcb-cursor0
 
       - name: Install Python dependencies
         run: |
@@ -54,26 +54,7 @@ jobs:
       - name: Run unit tests
         env:
           QT_QPA_PLATFORM: offscreen
-        shell: python
-        run: |
-          import os, sys, unittest
-          from pathlib import Path
-
-          sys.path.insert(0, os.getcwd())
-          has_ext = Path("extension/core/content-core.js").is_file()
-          suite = unittest.defaultTestLoader.discover("tests")
-
-          def filter_suite(s):
-              out = unittest.TestSuite()
-              for item in s:
-                  if isinstance(item, unittest.TestSuite):
-                      out.addTest(filter_suite(item))
-                  elif has_ext or "test_nizi_009" not in item.id():
-                      out.addTest(item)
-              return out
-
-          res = unittest.TextTestRunner(verbosity=2).run(filter_suite(suite))
-          sys.exit(0 if res.wasSuccessful() else 1)
+        run: python -m unittest discover -s tests -v
 
       - name: Build native SwiftUI frontend (macOS)
         if: runner.os == 'macOS' && hashFiles('macos/NiziPOSConnectorApp/Package.swift') != ''

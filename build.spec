@@ -6,6 +6,7 @@ Build with:  pyinstaller build.spec
 
 import json
 import os
+import re
 import sys
 import platform
 
@@ -13,18 +14,41 @@ import platform
 is_mac = platform.system() == "Darwin"
 
 base_dir = os.path.dirname(os.path.abspath(SPEC))
+sys.path.insert(0, base_dir)
+from ota.repository import git_origin_repo, normalize_github_repo  # noqa: E402
 
-def _read_bundle_version() -> str:
-    env_ver = (os.environ.get("NIZI_BUILD_VERSION") or "").strip()
-    if env_ver:
-        return env_ver
-    try:
-        meta = json.loads(open(os.path.join(base_dir, "config.json"), encoding="utf-8").read())
-        return str(meta.get("version") or "1.0.0").strip() or "1.0.0"
-    except Exception:
-        return "1.0.0"
 
-bundle_version = _read_bundle_version()
+def _stamp_dist_config() -> tuple[str, str]:
+    """Write the bundled config.json with release metadata; return (path, version).
+
+    Tracked ``config.json`` is never modified. Overrides:
+    * ``NIZI_BUILD_VERSION``             — release version (CI: tag without ``v``).
+    * ``NIZI_POS_CONNECTOR_GITHUB_REPO`` — OTA repository (CI: ``github.repository``).
+    Local builds fall back to ``config.json`` values, then the git ``origin`` remote.
+    """
+    with open(os.path.join(base_dir, "config.json"), encoding="utf-8") as f:
+        meta = json.load(f)
+    version = (os.environ.get("NIZI_BUILD_VERSION") or str(meta.get("version") or "")).strip() or "0.0.0"
+    repo = normalize_github_repo(
+        os.environ.get("NIZI_POS_CONNECTOR_GITHUB_REPO") or meta.get("github_repo")
+    ) or git_origin_repo(base_dir) or ""
+    if not repo:
+        print("WARNING: no GitHub repository resolved; OTA updates are disabled in this build.")
+    meta["version"] = version
+    meta["github_repo"] = repo
+    out_dir = os.path.join(base_dir, "build", "dist-config")
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, "config.json")
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+    print(f"Bundled metadata: version={version} github_repo={repo or '<none>'}")
+    return out_path, version
+
+
+dist_config_path, release_version = _stamp_dist_config()
+# CFBundle*Version must be numeric (pre-release suffixes are not allowed).
+_numeric = re.match(r"\d+(?:\.\d+)*", release_version)
+bundle_version = _numeric.group(0) if _numeric else "0.0.0"
 mac_icns = os.path.join(base_dir, "assets", "icon.icns")
 exe_icon = mac_icns if (is_mac and os.path.exists(mac_icns)) else os.path.join(base_dir, "assets", "icon.ico")
 
@@ -46,7 +70,10 @@ local_modules = [
     os.path.join(base_dir, "security.py"),
     os.path.join(base_dir, "backend_rpc.py"),
     os.path.join(base_dir, "ota", "update_manager.py"),
+    os.path.join(base_dir, "ota", "service.py"),
     os.path.join(base_dir, "ota", "github.py"),
+    os.path.join(base_dir, "ota", "versioning.py"),
+    os.path.join(base_dir, "ota", "repository.py"),
     os.path.join(base_dir, "ota", "firmware_api.py"),
 ]
 
@@ -57,7 +84,7 @@ a_main = Analysis(
     datas=[
         (os.path.join(base_dir, 'static'), 'static'),
         (os.path.join(base_dir, 'assets'), 'assets'),
-        (os.path.join(base_dir, 'config.json'), '.'),
+        (dist_config_path, '.'),
     ],
     hiddenimports=[
         'flask',
@@ -85,7 +112,10 @@ a_main = Analysis(
         'backend_rpc',
         'ota',
         'ota.update_manager',
+        'ota.service',
         'ota.github',
+        'ota.versioning',
+        'ota.repository',
         'ota.firmware_api',
         'waitress',
     ],

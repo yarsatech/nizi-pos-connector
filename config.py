@@ -238,17 +238,25 @@ class Config:
     @property
     def github_repo(self) -> str:
         """
-        GitHub repo ``owner/name`` for OTA.
+        GitHub repository (``owner/name`` or URL) that publishes OTA releases.
 
-        1) ``NIZI_POS_CONNECTOR_GITHUB_REPO``
+        Resolution order:
+        1) ``NIZI_POS_CONNECTOR_GITHUB_REPO`` environment variable
         2) User ``config.json`` key ``github_repo``
-        3) ``github_repo`` in bundled/repo ``config.json`` (distribution metadata)
+        3) Bundled ``config.json`` key ``github_repo`` (stamped by the release build)
+        4) Source checkouts only: ``remote.origin.url`` of the git work tree, so fork
+           clones resolve their own repository without editing tracked files.
         """
-        return (
+        explicit = (
             os.environ.get("NIZI_POS_CONNECTOR_GITHUB_REPO")
             or self._config.get("github_repo")
             or embedded_github_repo()
         )
+        if explicit or getattr(sys, "frozen", False):
+            return str(explicit or "").strip()
+        from ota.repository import git_origin_repo
+
+        return git_origin_repo(_repo_root()) or ""
 
     @property
     def contact_url(self) -> str:

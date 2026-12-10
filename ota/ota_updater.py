@@ -16,10 +16,14 @@ from config import (
     MAIN_EXE_BASENAME,
     OTA_HELPER_CAPTION,
     OTA_STAGING_DIR_PREFIX,
+    OTA_TEMP_DIR_NAME,
 )
 
 
 logger = logging.getLogger("nizi_pos_connector.ota_updater")
+
+# Exit code when the operator declines (or the OS refuses) privilege elevation.
+EXIT_ELEVATION_REFUSED = 3
 
 
 def _configure_logger(log_file: Optional[str]):
@@ -106,32 +110,18 @@ def _resolve_main_exe_path(base_dir: str) -> Optional[str]:
     return None
 
 
-def _restart_app(exe_path: str, target_dir: str, console_user: Optional[str] = None):
-    """Restart the application across platforms (dropping root when elevated)."""
+def _restart_app(exe_path: str, target_dir: str) -> None:
+    """Relaunch the application from the non-elevated updater process.
+
+    The elevated helper never relaunches the app: on Windows an over-the-shoulder UAC
+    elevation runs under a different administrator account, whose profile would hold a
+    different ``user_config_dir`` and DPAPI master key (and therefore a new API key).
+    """
     if sys.platform.startswith("darwin"):
         app_idx = exe_path.find(".app")
         bundle_path = exe_path[:app_idx + 4] if app_idx != -1 else target_dir
-        if console_user and console_user != "loginwindow" and os.geteuid() == 0:
-            subprocess.Popen(["sudo", "-u", console_user, "open", "-n", bundle_path])
-            return
         subprocess.Popen(["open", "-n", bundle_path])
         return
-    if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0:
-        pkexec_uid = os.environ.get("PKEXEC_UID")
-        if pkexec_uid and pkexec_uid.isdigit():
-            try:
-                import pwd
-
-                pw = pwd.getpwuid(int(pkexec_uid))
-
-                def _drop_privs():
-                    os.setgid(pw.pw_gid)
-                    os.setuid(pw.pw_uid)
-
-                subprocess.Popen([exe_path], cwd=target_dir, preexec_fn=_drop_privs)
-                return
-            except Exception as e:
-                logger.warning("Failed to drop root privileges on Linux relaunch: %s", e)
     subprocess.Popen([exe_path], cwd=target_dir)
 
 
@@ -222,7 +212,7 @@ def _relaunch_elevated_windows(argv: list[str]) -> int:
 
     if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)):
         logger.error("Windows UAC elevation failed or was cancelled.")
-        return 1
+        return EXIT_ELEVATION_REFUSED
     if not sei.hProcess:
         return 0
     ctypes.windll.kernel32.WaitForSingleObject(sei.hProcess, 0xFFFFFFFF)
@@ -241,9 +231,10 @@ def _relaunch_elevated(argv: list[str]) -> int:
     pkexec = shutil.which("pkexec")
     if pkexec:
         res = subprocess.run([pkexec] + argv)
-        return res.returncode
+        # pkexec: 126 = authorization denied, 127 = dialog dismissed.
+        return EXIT_ELEVATION_REFUSED if res.returncode in (126, 127) else res.returncode
     logger.error("No privilege elevation helper (pkexec) found on Linux.")
-    return 1
+    return EXIT_ELEVATION_REFUSED
 
 
 def _relaunch_elevated_macos(argv: list[str]) -> int:
@@ -259,6 +250,8 @@ def _relaunch_elevated_macos(argv: list[str]) -> int:
     if res.returncode != 0:
         err = (res.stderr or "").strip() or "Administrator authorization failed or was cancelled."
         logger.error("macOS elevated OTA launch failed: %s", err)
+        if "-128" in err or "User canceled" in err:
+            return EXIT_ELEVATION_REFUSED
     return res.returncode
 
 
@@ -362,6 +355,13 @@ def _move_with_retry(src: str, dst: str, *, retries: int = 25, delay_s: float = 
 
 def _is_macos_app_bundle(path: Optional[str]) -> bool:
     return bool(path) and sys.platform.startswith("darwin") and path.rstrip(os.sep).endswith(".app")
+
+
+def _cleanup_download_staging(update_zip: str) -> None:
+    """Remove the frontend's download staging directory once the archive is consumed."""
+    staging = os.path.dirname(os.path.abspath(update_zip))
+    if os.path.basename(staging).startswith(OTA_TEMP_DIR_NAME):
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def _extract_update_zip(update_zip: str, extract_root: str) -> None:
@@ -472,101 +472,73 @@ def _update_windows_registry_version(new_version: str):
         logger.error(f"Failed to update registry: {e}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Nizi POS Connector OTA updater helper")
-    parser.add_argument(
-        "--target-dir", required=True, help=f"Installed folder containing {MAIN_EXE_BASENAME}"
-    )
-    parser.add_argument("--update-zip", required=True, help="Downloaded OTA zip file")
-    parser.add_argument(
-        "--main-exe", required=False, help=f"Path to {MAIN_EXE_BASENAME} inside target-dir"
-    )
-    parser.add_argument("--log-file", required=False, help="Updater log file path")
-    parser.add_argument("--new-version", required=False, help="New version of the application")
-    parser.add_argument("--elevated", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
-
-    _configure_logger(args.log_file)
-
-    target_dir = os.path.abspath(args.target_dir)
-    update_zip = os.path.abspath(args.update_zip)
-    main_exe_arg = args.main_exe
-    updater_exe_name = os.path.basename(sys.executable)
-    updater_exe_name_lower = updater_exe_name.lower()
-    is_mac_bundle = _is_macos_app_bundle(target_dir)
-
-    if not os.path.isdir(target_dir):
-        _show_error_box(f"Updater cannot find target folder:\n{target_dir}")
-        return 2
-    if not os.path.exists(update_zip):
-        _show_error_box(f"Updater cannot find update zip:\n{update_zip}")
-        return 2
-
-    if not args.elevated and not _is_install_dir_writable(target_dir):
-        logger.info("Target install directory requires administrator privileges; requesting elevation...")
-        elevated_argv = [
-            sys.executable,
-            "--target-dir",
-            target_dir,
-            "--update-zip",
-            update_zip,
-            "--elevated",
-        ]
-        if main_exe_arg:
-            elevated_argv.extend(["--main-exe", main_exe_arg])
-        if args.log_file:
-            elevated_argv.extend(["--log-file", args.log_file])
-        if args.new_version:
-            elevated_argv.extend(["--new-version", args.new_version])
-        rc = _relaunch_elevated(elevated_argv)
-        if rc != 0:
-            _show_error_box("Administrator permission is required to update Nizi POS Connector.")
-        return rc
-
-    # Forcibly terminate any running instances of the main app to release file locks
-    logger.info(f"Terminating any running instances of {MAIN_EXE_BASENAME}...")
-    if sys.platform.startswith("win"):
-        try:
+def _terminate_running_app(target_dir: str, updater_exe_name: str) -> None:
+    """Forcibly stop running app instances so installed files are unlocked."""
+    logger.info("Terminating any running instances of %s...", MAIN_EXE_BASENAME)
+    try:
+        if sys.platform.startswith("win"):
             exe_names = [MAIN_EXE_BASENAME]
             if not MAIN_EXE_BASENAME.lower().endswith(".exe"):
                 exe_names.append(f"{MAIN_EXE_BASENAME}.exe")
             for name in exe_names:
-                subprocess.run(["taskkill", "/F", "/IM", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            # Give Windows a moment to release locks
-            time.sleep(0.5)
-        except Exception as e:
-            logger.warning(f"Failed to run taskkill: {e}")
-    else:
-        try:
+                subprocess.run(
+                    ["taskkill", "/F", "/IM", name],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        else:
             _terminate_posix_app_processes(
-                target_dir,
-                MAIN_EXE_BASENAME.replace(".exe", ""),
-                updater_exe_name,
+                target_dir, MAIN_EXE_BASENAME.replace(".exe", ""), updater_exe_name
             )
-            time.sleep(0.5)
-        except Exception as e:
-            logger.warning(f"Failed to terminate app processes: {e}")
+        time.sleep(0.5)  # allow the OS to release file locks
+    except Exception as e:
+        logger.warning("Failed to terminate app processes: %s", e)
 
-    # If the log file is inside the target folder, we must avoid moving it during
-    # backup on Windows (moving/renaming a file that's open causes WinError 32).
-    log_file_abs = os.path.abspath(args.log_file) if args.log_file else None
+
+def _restore_backup(target_dir: str, backup_dir: str, updater_exe_name_lower: str, is_mac_bundle: bool) -> None:
+    """Remove partially installed files and move the backup back into *target_dir*."""
+    for entry in os.listdir(target_dir):
+        if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle):
+            continue
+        _safe_delete_entry(os.path.join(target_dir, entry))
+    for entry in os.listdir(backup_dir):
+        _move_with_retry(os.path.join(backup_dir, entry), os.path.join(target_dir, entry))
+
+
+def _apply_update(
+    *,
+    target_dir: str,
+    update_zip: str,
+    main_exe_arg: Optional[str],
+    log_file: Optional[str],
+    new_version: Optional[str],
+) -> int:
+    """Swap the installed application files for the archive contents, rolling back on failure.
+
+    Returns 0 on success, 1 on failure (with the previous install restored when possible).
+    """
+    updater_exe_name = os.path.basename(sys.executable)
+    updater_exe_name_lower = updater_exe_name.lower()
+    is_mac_bundle = _is_macos_app_bundle(target_dir)
     console_user = _get_console_user() if is_mac_bundle else None
+    # Moving an open log file on Windows raises WinError 32, so it is never backed up.
+    log_file_abs = os.path.abspath(log_file) if log_file else None
 
-    backup_dir = None
-    staging_dir = None
+    _terminate_running_app(target_dir, updater_exe_name)
 
+    backup_dir: Optional[str] = None
+    staging_dir: Optional[str] = None
     try:
         staging_dir = tempfile.mkdtemp(prefix=OTA_STAGING_DIR_PREFIX)
         extract_root = os.path.join(staging_dir, "extract")
         os.makedirs(extract_root, exist_ok=True)
 
-        logger.info(f"Extracting update zip: {update_zip}")
+        logger.info("Extracting update zip: %s", update_zip)
         _extract_update_zip(update_zip, extract_root)
 
         app_root = _find_app_root(extract_root, target_dir=target_dir)
         if not app_root:
             raise RuntimeError(f"Could not locate {MAIN_EXE_BASENAME} inside the update ZIP.")
-
         new_main_exe = _resolve_main_exe_path(app_root)
         if not new_main_exe or not os.path.exists(new_main_exe):
             raise RuntimeError(f"Update ZIP does not contain {MAIN_EXE_BASENAME}.")
@@ -577,33 +549,27 @@ def main():
             else (_resolve_main_exe_path(target_dir) or os.path.join(target_dir, MAIN_EXE_BASENAME))
         )
 
-        # Stage backup in system temp so parent directory (/Applications, /opt, Program Files) need not be writable.
+        # Backup lives in system temp so the install parent (/Applications, /opt, Program Files)
+        # need not be writable.
         backup_dir = tempfile.mkdtemp(prefix=INSTALL_BACKUP_DIR_PREFIX)
-
-        logger.info(f"Backing up old install to: {backup_dir}")
+        logger.info("Backing up current install to: %s", backup_dir)
         for entry in os.listdir(target_dir):
             if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle):
                 continue
             src = os.path.join(target_dir, entry)
             if log_file_abs and os.path.abspath(src).lower() == log_file_abs.lower():
-                logger.info("Skipping backup of open log file: ota.log")
                 continue
-            dst = os.path.join(backup_dir, entry)
-            _move_with_retry(src, dst)
+            _move_with_retry(src, os.path.join(backup_dir, entry))
 
-        # Copy the new app contents into target_dir.
-        logger.info(f"Installing new files into: {target_dir}")
+        logger.info("Installing new files into: %s", target_dir)
         for entry in os.listdir(app_root):
+            # Never overwrite the running updater or the Inno Setup uninstaller.
             if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle):
-                # Safety: never overwrite the running updater or Inno Setup uninstaller.
                 continue
-
-            src = os.path.join(app_root, entry)
-            dst = os.path.join(target_dir, entry)
-            _copy_entry_preserving_symlinks(src, dst)
+            _copy_entry_preserving_symlinks(os.path.join(app_root, entry), os.path.join(target_dir, entry))
 
         if is_mac_bundle:
-            # Preserve existing ota-updater inside Contents/MacOS when excluded from OTA ZIP.
+            # The OTA archive excludes ota-updater; carry the existing helper forward.
             new_updater = os.path.join(target_dir, "Contents", "MacOS", updater_exe_name)
             old_updater = os.path.join(backup_dir, "Contents", "MacOS", updater_exe_name)
             if not os.path.exists(new_updater) and os.path.exists(old_updater):
@@ -613,70 +579,115 @@ def main():
             _finalize_macos_bundle(target_dir, console_user=console_user)
 
         if not os.path.exists(main_exe_path):
-            raise RuntimeError(
-                f"Update failed validation: {MAIN_EXE_BASENAME} not found after install."
-            )
+            raise RuntimeError(f"Update failed validation: {MAIN_EXE_BASENAME} not found after install.")
         if os.name == "posix" and os.path.isfile(main_exe_path):
             os.chmod(main_exe_path, 0o755)
 
-        # Cleanup backup after success.
-        try:
-            shutil.rmtree(backup_dir, ignore_errors=True)
-            backup_dir = None
-        except Exception:
-            pass
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        backup_dir = None
 
-        # Update Windows Registry with the new version if provided
-        if args.new_version:
-            _update_windows_registry_version(args.new_version)
-
-        # Restart new version.
-        logger.info("Restarting updated app...")
-        _restart_app(main_exe_path, target_dir, console_user=console_user)
+        if new_version:
+            _update_windows_registry_version(new_version)
+        logger.info("Update to %s installed.", new_version or "new version")
         return 0
     except Exception as e:
         logger.exception("OTA update failed")
         _show_error_box(str(e))
-
-        # Restore previous install if we already moved files.
         if backup_dir and os.path.isdir(backup_dir):
             try:
-                # Remove partially installed new files (keep updater and uninstaller).
-                for entry in os.listdir(target_dir):
-                    if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle):
-                        continue
-                    dst = os.path.join(target_dir, entry)
-                    _safe_delete_entry(dst)
-
-                # Move backup back.
-                for entry in os.listdir(backup_dir):
-                    src = os.path.join(backup_dir, entry)
-                    dst = os.path.join(target_dir, entry)
-                    _move_with_retry(src, dst)
-
-                # Try to launch the current (restored) version.
+                _restore_backup(target_dir, backup_dir, updater_exe_name_lower, is_mac_bundle)
                 if is_mac_bundle:
                     _finalize_macos_bundle(target_dir, console_user=console_user)
-                restored_main = _resolve_main_exe_path(target_dir) or os.path.join(target_dir, MAIN_EXE_BASENAME)
-                if os.path.exists(restored_main):
-                    _restart_app(restored_main, target_dir, console_user=console_user)
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                logger.info("Previous install restored.")
             except Exception:
-                pass
-            finally:
-                try:
-                    shutil.rmtree(backup_dir, ignore_errors=True)
-                except Exception:
-                    pass
-
+                # Keep the backup: it is the only intact copy of the previous install.
+                logger.exception("Rollback failed; previous install preserved at %s", backup_dir)
+                _show_error_box(
+                    "Update rollback failed. The previous installation is preserved at:\n"
+                    f"{backup_dir}"
+                )
         return 1
     finally:
         if staging_dir and os.path.isdir(staging_dir):
-            try:
-                shutil.rmtree(staging_dir, ignore_errors=True)
-            except Exception:
-                pass
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _launch_installed_app(target_dir: str, main_exe_arg: Optional[str]) -> None:
+    exe = (
+        os.path.abspath(main_exe_arg)
+        if main_exe_arg and os.path.exists(main_exe_arg)
+        else _resolve_main_exe_path(target_dir)
+    )
+    if exe and os.path.exists(exe):
+        logger.info("Relaunching application: %s", exe)
+        _restart_app(exe, target_dir)
+    else:
+        logger.error("Cannot relaunch: %s not found in %s", MAIN_EXE_BASENAME, target_dir)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Nizi POS Connector OTA updater helper")
+    parser.add_argument("--target-dir", required=True, help=f"Installed folder containing {MAIN_EXE_BASENAME}")
+    parser.add_argument("--update-zip", required=True, help="Downloaded, SHA-256 verified OTA zip file")
+    parser.add_argument("--main-exe", required=False, help=f"Path to {MAIN_EXE_BASENAME} inside target-dir")
+    parser.add_argument("--log-file", required=False, help="Updater log file path")
+    parser.add_argument("--new-version", required=False, help="Version being installed")
+    # Internal: set on the privileged re-invocation, which installs but never relaunches.
+    parser.add_argument("--elevated", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    _configure_logger(args.log_file)
+
+    target_dir = os.path.abspath(args.target_dir)
+    update_zip = os.path.abspath(args.update_zip)
+
+    if not os.path.isdir(target_dir):
+        _show_error_box(f"Updater cannot find target folder:\n{target_dir}")
+        return 2
+    if not os.path.exists(update_zip):
+        _show_error_box(f"Updater cannot find update zip:\n{update_zip}")
+        return 2
+
+    if args.elevated:
+        return _apply_update(
+            target_dir=target_dir,
+            update_zip=update_zip,
+            main_exe_arg=args.main_exe,
+            log_file=args.log_file,
+            new_version=args.new_version,
+        )
+
+    try:
+        if _is_install_dir_writable(target_dir):
+            rc = _apply_update(
+                target_dir=target_dir,
+                update_zip=update_zip,
+                main_exe_arg=args.main_exe,
+                log_file=args.log_file,
+                new_version=args.new_version,
+            )
+        else:
+            logger.info("Install directory requires administrator privileges; requesting elevation...")
+            elevated_argv = [sys.executable, "--target-dir", target_dir, "--update-zip", update_zip, "--elevated"]
+            for flag, value in (
+                ("--main-exe", args.main_exe),
+                ("--log-file", args.log_file),
+                ("--new-version", args.new_version),
+            ):
+                if value:
+                    elevated_argv.extend([flag, value])
+            rc = _relaunch_elevated(elevated_argv)
+            if rc == EXIT_ELEVATION_REFUSED:
+                _show_error_box("Administrator permission is required to update Nizi POS Connector.")
+            elif rc != 0:
+                logger.error("Elevated update returned %s", rc)
+        # Relaunch as the invoking user: the new version on success, the restored one otherwise.
+        _launch_installed_app(target_dir, args.main_exe)
+        return rc
+    finally:
+        _cleanup_download_staging(update_zip)
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

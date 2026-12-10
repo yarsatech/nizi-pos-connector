@@ -11,8 +11,6 @@ struct SerialPortInfo: Identifiable, Hashable {
 struct OtaUpdateInfo {
     let currentVersion: String
     let latestVersion: String
-    let zipUrl: String
-    let sha256: String
 }
 
 enum ControlTab: Int, CaseIterable, Identifiable {
@@ -448,27 +446,20 @@ final class BackendClient: ObservableObject {
     func checkOta() async {
         guard let res = try? await call("check_ota"),
               (res["update_available"] as? Bool) == true,
-              let latest = res["latest_version"] as? String,
-              let zipUrl = res["zip_url"] as? String,
-              let sha = res["sha256"] as? String else { return }
+              let latest = res["latest_version"] as? String else { return }
         otaUpdate = OtaUpdateInfo(
             currentVersion: res["current_version"] as? String ?? appVersion,
-            latestVersion: latest,
-            zipUrl: zipUrl,
-            sha256: sha
+            latestVersion: latest
         )
     }
 
     func installOta() async {
-        guard let ota = otaUpdate else { return }
+        guard otaUpdate != nil else { return }
         otaError = nil
         otaInstalling = true
         do {
-            _ = try await call("install_ota", params: [
-                "zip_url": ota.zipUrl,
-                "sha256": ota.sha256,
-                "latest_version": ota.latestVersion,
-            ])
+            // The backend installs only the update it resolved and verified in check_ota.
+            _ = try await call("install_ota")
             NSApplication.shared.terminate(nil)
         } catch {
             otaInstalling = false

@@ -42,6 +42,12 @@ from web_server import (
     socketio,
 )
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_EXTENSION_PRESENT = (_PROJECT_ROOT / "extension" / "core" / "content-core.js").is_file()
+_requires_extension = unittest.skipUnless(
+    _EXTENSION_PRESENT, "extension submodule not checked out"
+)
+
 
 class TestVAPTSecurity(unittest.TestCase):
 
@@ -312,12 +318,18 @@ class TestVAPTSecurity(unittest.TestCase):
         # 1. Reject short keys (< 16 chars)
         with self.assertRaises(ValueError) as ctx:
             validate_custom_api_key("ShortKey123")
-        self.assertIn("between 16 and 32", str(ctx.exception))
+        self.assertIn("between 16 and 128", str(ctx.exception))
 
-        # 2. Reject long keys (> 32 chars)
+        # 2. Reject long keys (> 128 chars)
         with self.assertRaises(ValueError) as ctx:
-            validate_custom_api_key("A" * 33)
-        self.assertIn("between 16 and 32", str(ctx.exception))
+            validate_custom_api_key("A" * 129)
+        self.assertIn("between 16 and 128", str(ctx.exception))
+
+        # 2b. Accept a high-entropy 128-character key (legacy integration migration)
+        import hashlib
+        legacy_len_key = hashlib.sha512(b"nizi-migration-1").hexdigest()
+        self.assertEqual(len(legacy_len_key), 128)
+        self.assertEqual(validate_custom_api_key(legacy_len_key), legacy_len_key)
 
         # 3. Reject pure letters (no diversity)
         with self.assertRaises(ValueError) as ctx:
@@ -395,6 +407,7 @@ class TestVAPTSecurity(unittest.TestCase):
 
     # ── 9. NIZI-009 Centralized Anti-Forgery State Machine & Session Binding ─────
 
+    @_requires_extension
     def test_nizi_009_core_anti_forgery_state_machine(self):
         """
         Verify that the centralized extension core (NiziPosCore in content-core.js) enforces:
@@ -510,6 +523,7 @@ process.exit(0);
         proc = subprocess.run(["node", "-e", node_sim_script], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, f"Node simulation failed with code {proc.returncode}: {proc.stderr}")
 
+    @_requires_extension
     def test_nizi_009_all_site_adapters_exact_code_mapping_and_zero_fallbacks(self):
         """
         Verify that ALL site adapters (Fonepay, NepalPay, Revenue FCGO, Sutra FCGO, Sutrarajaswa FCGO) enforce:

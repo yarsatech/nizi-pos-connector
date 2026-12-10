@@ -1,6 +1,6 @@
 #!/bin/bash
 # -----------------------------------------------------------------------------
-# NiziPOS Linux Unified Package Builder
+# Nizi POS Connector Linux Unified Package Builder
 # Consolidates .deb, .rpm, and .tar.zst (Arch) builds.
 # -----------------------------------------------------------------------------
 
@@ -39,6 +39,12 @@ if [ -z "$APP_VERSION" ]; then
     echo "Example: ./build_linux.sh all 1.2.3"
     exit 1
 fi
+
+# Package-format versions: a SemVer pre-release ("2.3.0-rc.1") must sort below its
+# release, which Debian expresses with "~" and RPM/pacman with "~" or "_" respectively.
+DEB_VERSION="${APP_VERSION//-/\~}"
+RPM_VERSION="${APP_VERSION//-/\~}"
+ARCH_VERSION="${APP_VERSION//-/_}"
 
 # Common Metadata
 PUBLISHER=$(read_config "app_author")
@@ -119,7 +125,7 @@ EOF
     INSTALLED_SIZE=$(du -sk "$PKGDIR${INSTALL_PREFIX}" | cut -f1)
     cat >"$PKGDIR/DEBIAN/control" <<EOF
 Package: ${APP_NAME}
-Version: ${APP_VERSION}
+Version: ${DEB_VERSION}
 Section: misc
 Priority: optional
 Architecture: ${ARCHITECTURE_DEB}
@@ -237,7 +243,7 @@ EOF
     SPEC_FILE="${RPMBUILD_DIR}/SPECS/${APP_NAME}.spec"
     cat >"$SPEC_FILE" <<SPECEOF
 Name:           ${APP_NAME}
-Version:        ${APP_VERSION//-/_}
+Version:        ${RPM_VERSION}
 Release:        1
 Summary:        ${DESCRIPTION}
 License:        Proprietary
@@ -362,7 +368,7 @@ EOF
     
     cat >"${PKGDIR}/.PKGINFO" <<EOF
 pkgname = ${APP_NAME}
-pkgver = ${APP_VERSION}
+pkgver = ${ARCH_VERSION}-1
 pkgdesc = ${DESCRIPTION}
 url = ${PUBLISHER_URL}
 builddate = $(date +%s)

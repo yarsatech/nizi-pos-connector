@@ -65,38 +65,43 @@ class TestBackendRpc(unittest.TestCase):
                     self.assertEqual(out["cors_mode"], "allow_all")
                     self.assertEqual(out["cors_allowed_origins"], ["http://test.localhost:8005"])
 
-    def test_darwin_launch_ota_updater_stages_outside_bundle(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            macos_dir = root / "NiziPOSConnector.app" / "Contents" / "MacOS"
-            macos_dir.mkdir(parents=True)
-            updater_exe = macos_dir / "ota-updater"
-            main_exe = macos_dir / "NiziPOSConnector"
-            updater_exe.write_text("#!/bin/sh\n", encoding="utf-8")
-            main_exe.write_text("#!/bin/sh\n", encoding="utf-8")
-            staging = root / "staging"
-            staging.mkdir()
-            zip_path = staging / "update.zip"
-            zip_path.write_bytes(b"zip")
+    def test_check_ota_exposes_no_download_parameters(self):
+        """The frontend learns only versions; URLs and digests stay inside the backend."""
+        from ota.github import UpdateInfo
 
-            from ota.update_manager import UpdateManager
+        service = MagicMock()
+        service.check.return_value = UpdateInfo("9.9.9", "https://example.com/u.zip", "a" * 64)
+        with patch("backend_rpc._ota_service", return_value=service):
+            res = _dispatch(self.mock_device, "check_ota", {})
+        self.assertTrue(res["update_available"])
+        self.assertEqual(res["latest_version"], "9.9.9")
+        self.assertNotIn("zip_url", res)
+        self.assertNotIn("sha256", res)
 
-            with patch("ota.update_manager.sys.platform", "darwin"), \
-                 patch("ota.update_manager.subprocess.Popen") as mock_popen:
-                UpdateManager.launch_ota_updater(
-                    updater_exe=updater_exe,
-                    main_exe=main_exe,
-                    installed_dir=macos_dir,
-                    staging_dir=staging,
-                    zip_path=zip_path,
-                    log_file=root / "ota.log",
-                    new_version="2.2.0",
-                )
-                spawned_cmd = mock_popen.call_args[0][0]
-                self.assertEqual(Path(spawned_cmd[0]), staging / "ota-updater")
-                self.assertEqual(mock_popen.call_args[1]["cwd"], str(staging))
-                self.assertEqual(spawned_cmd[spawned_cmd.index("--target-dir") + 1], str(root / "NiziPOSConnector.app"))
+    def test_install_ota_ignores_caller_supplied_urls(self):
+        """install_ota installs only the update resolved by check_ota."""
+        from ota.github import UpdateInfo
 
+        pending = UpdateInfo("9.9.9", "https://github.com/o/r/u.zip", "a" * 64)
+        service = MagicMock()
+        service.pending = pending
+        with patch("backend_rpc._ota_service", return_value=service):
+            res = _dispatch(
+                self.mock_device,
+                "install_ota",
+                {"zip_url": "https://attacker.example/evil.zip", "sha256": "b" * 64},
+            )
+        self.assertTrue(res["launched"])
+        self.assertEqual(service.download.call_args[0][0], pending)
+        service.install.assert_called_once_with(service.download.return_value)
+
+    def test_install_ota_requires_prior_check(self):
+        service = MagicMock()
+        service.pending = None
+        with patch("backend_rpc._ota_service", return_value=service):
+            with self.assertRaises(RuntimeError):
+                _dispatch(self.mock_device, "install_ota", {})
+        service.download.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

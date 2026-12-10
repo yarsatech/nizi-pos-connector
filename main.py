@@ -83,14 +83,8 @@ def main():
         from backend_rpc import run_headless_rpc
         sys.exit(run_headless_rpc())
 
-    # Quit handler — called when user clicks "Quit" in system tray
-    def on_quit():
-        logger.info("Shutting down …")
-        os._exit(0)  # Ensure all threads are terminated immediately
-
     # Create the PyQt6 Application
     from PyQt6.QtWidgets import QApplication
-    from ota import UpdateManager
     from PyQt6.QtGui import QIcon
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -100,24 +94,6 @@ def main():
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
 
-    # ── OTA update check (before starting server/tray UI) ─────────────
-    if getattr(sys, "frozen", False):
-        try:
-            updater = UpdateManager(
-                github_repo=getattr(config, "github_repo", ""),
-                current_version=APP_VERSION,
-                config_dir=config.config_dir,
-            )
-            launched = updater.prompt_and_update(parent_widget=None)
-            if launched:
-                # The updater will restart the new app. Do not start the old version.
-                os._exit(0)
-        except Exception as e:
-            logger.error(f"OTA update check failed (continuing): {e}")
-    else:
-        logger.info("Running in development mode; skipping startup OTA update check.")
-
-    # Import UI/server after OTA check so "Download latest" can fully block startup.
     from web_server import start_server_thread, get_device_manager
     from tray_app import TrayApp
 
@@ -160,7 +136,29 @@ def main():
 
     # Run system tray on the main thread
     tray = TrayApp(device_manager=device, ui_app=ui, on_quit=on_quit)
-    
+
+    # ── OTA update check (background; prompts when a newer release exists) ──
+    update_manager = None
+    if getattr(sys, "frozen", False):
+        from ota.service import OtaService
+        from ota.update_manager import UpdateManager
+
+        def on_update_launched():
+            logger.info("OTA helper launched; exiting so it can replace installed files.")
+            device.disconnect()
+            os._exit(0)
+
+        update_manager = UpdateManager(
+            OtaService(
+                github_repo=config.github_repo,
+                current_version=APP_VERSION,
+                config_dir=config.config_dir,
+            )
+        )
+        update_manager.check_in_background(on_launched=on_update_launched)
+    else:
+        logger.info("Running from source; skipping OTA update check.")
+
     # Run UI on main thread (required by Qt)
     sys.exit(app.exec())
 
