@@ -38,7 +38,8 @@ from ota.service import (
 )
 from ota.update_manager import DownloadWorker
 
-_EXE_SUFFIX = ".exe" if sys.platform.startswith("win") else ""
+_IS_WINDOWS = sys.platform.startswith("win")
+_EXE_SUFFIX = ".exe" if _IS_WINDOWS else ""
 
 
 class TestOtaLifecycleEngine(unittest.TestCase):
@@ -383,8 +384,10 @@ class TestOtaUpdaterProcess(unittest.TestCase):
         (self.target / f"NiziPOSConnector{_EXE_SUFFIX}").write_bytes(b"OLD_MAIN")
         (self.target / "_internal" / "old_only.txt").write_text("stale", encoding="utf-8")
         (self.target / f"ota-updater{_EXE_SUFFIX}").write_bytes(b"INSTALLED_UPDATER")
-        (self.target / "unins000.exe").write_bytes(b"INNO_UNINSTALLER")
-        (self.target / "unins000.dat").write_bytes(b"INNO_UNINSTALL_LOG")
+        if _IS_WINDOWS:
+            # Inno Setup uninstaller entries exist only in Windows installations.
+            (self.target / "unins000.exe").write_bytes(b"INNO_UNINSTALLER")
+            (self.target / "unins000.dat").write_bytes(b"INNO_UNINSTALL_LOG")
 
         # Per-user state lives in user_config_dir, outside the install directory.
         self.user_dir = self.root / "user_config"
@@ -448,8 +451,9 @@ class TestOtaUpdaterProcess(unittest.TestCase):
         self.assertFalse((self.target / "_internal" / "old_only.txt").exists())
         # Running updater and Inno Setup uninstaller survive byte-identical.
         self.assertEqual((self.target / f"ota-updater{_EXE_SUFFIX}").read_bytes(), b"INSTALLED_UPDATER")
-        self.assertEqual((self.target / "unins000.exe").read_bytes(), b"INNO_UNINSTALLER")
-        self.assertEqual((self.target / "unins000.dat").read_bytes(), b"INNO_UNINSTALL_LOG")
+        if _IS_WINDOWS:
+            self.assertEqual((self.target / "unins000.exe").read_bytes(), b"INNO_UNINSTALLER")
+            self.assertEqual((self.target / "unins000.dat").read_bytes(), b"INNO_UNINSTALL_LOG")
         # Per-user configuration and the protected API key are untouched.
         for name, data in user_before.items():
             if name != "ota.log":
@@ -474,7 +478,8 @@ class TestOtaUpdaterProcess(unittest.TestCase):
         rc, _ = self._run(executable=self._staged_helper())
         self.assertEqual(rc, 0)
         self.assertEqual((self.target / f"ota-updater{_EXE_SUFFIX}").read_bytes(), b"NEW_UPDATER")
-        self.assertEqual((self.target / "unins000.exe").read_bytes(), b"INNO_UNINSTALLER")
+        if _IS_WINDOWS:
+            self.assertEqual((self.target / "unins000.exe").read_bytes(), b"INNO_UNINSTALLER")
         self.assertEqual((self.target / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"NEW_MAIN")
 
     @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
