@@ -139,7 +139,6 @@ class TestBleChangePinDialog(unittest.TestCase):
         self.assertEqual(dlg.new_pin, "5678")
 
     def test_pin_visibility_toggle(self):
-        from PyQt6.QtWidgets import QLineEdit
         dlg = BleChangePinDialog()
         # Verify initial state is password
         self.assertEqual(dlg.old_pin_input.echoMode(), QLineEdit.EchoMode.Password)
@@ -290,7 +289,6 @@ class TestSettingsDialog(unittest.TestCase):
 class TestCustomApiKeyDialog(unittest.TestCase):
 
     def test_dialog_initial_state(self):
-        from PyQt6.QtWidgets import QLineEdit
         dlg = CustomApiKeyDialog()
         self.assertEqual(dlg.key_input.text(), "")
         self.assertEqual(dlg.key_input.maxLength(), CUSTOM_API_KEY_MAX_LEN)

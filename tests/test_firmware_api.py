@@ -334,16 +334,4 @@ class TestCheckUpdateAvailable(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    loader = unittest.TestLoader()
-    suite = unittest.TestSuite()
-    suite.addTests(loader.loadTestsFromTestCase(TestExtractModelCode))
-    suite.addTests(loader.loadTestsFromTestCase(TestStripFirmwarePrefix))
-    suite.addTests(loader.loadTestsFromTestCase(TestParseVersionTuple))
-    suite.addTests(loader.loadTestsFromTestCase(TestIsNewer))
-    suite.addTests(loader.loadTestsFromTestCase(TestBuildUpdateUrl))
-    suite.addTests(loader.loadTestsFromTestCase(TestGetFirmwareByModel))
-    suite.addTests(loader.loadTestsFromTestCase(TestCheckUpdateAvailable))
-
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(suite)
-    sys.exit(0 if result.wasSuccessful() else 1)
+    unittest.main()

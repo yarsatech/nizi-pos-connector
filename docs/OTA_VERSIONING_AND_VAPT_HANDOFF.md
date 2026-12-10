@@ -155,7 +155,7 @@ The workflow token defaults to `contents: read`; only `publish` holds `contents:
 | Serial I/O on the PyQt GUI thread | Device commands issued from slots block the event loop for the command timeout. | Scheduled refactor to a worker thread shared with `backend_rpc.py`. |
 | Socket.IO client loaded from a CDN | The dashboard script has no Subresource Integrity attribute. | Vendor the client into `static/` or add an SRI hash. |
 | Compilation of the SwiftUI frontend | `build_mac.sh` compiles `macos/NiziPOSConnectorApp` only in the `build-macos` release job; `ci.yml` does not build it. | Add a `swift build` step to the macOS leg of `ci.yml`. |
-| Extension tests in CI | Workflows check out the repository without submodules, so the NIZI-009 tests are skipped in CI. | Enable `submodules: true` on `actions/checkout` once the pinned extension commit is published on the extension remote. |
+| Extension tests in CI | Workflows check out the repository without submodules, so the NIZI-009 tests are skipped in CI. | The extension repository is private: enable `submodules: true` on `actions/checkout` with a read-only token for it once the pinned commit is published. |
 
 ## 9. Verification Procedure
 
