@@ -74,10 +74,11 @@ sequenceDiagram
     S->>GH: GET OTA zip (HTTPS)
     S->>S: SHA-256 verify; delete staging on mismatch
     UI->>S: install(staged)
-    S->>U: launch with --target-dir --update-zip
+    S->>S: extract new ota-updater from verified archive into staging
+    S->>U: launch staged helper with --target-dir --update-zip
     UI->>UI: disconnect device, exit
     U->>U: elevate if target not writable
-    U->>U: backup, extract (zip-slip checked), swap
+    U->>U: backup, extract (zip-slip checked), swap incl. ota-updater
     U-->>U: rollback from backup on failure
     U->>UI: relaunch as invoking user
 ```
@@ -89,11 +90,12 @@ sequenceDiagram
 | Transport | Manifest and archive URLs must use `https://`; plain HTTP manifests are rejected. |
 | Integrity | The manifest digest must be 64 hexadecimal characters. The archive is hashed after download and discarded on mismatch. |
 | Parameter isolation | `install_ota` accepts no parameters. Only the update discovered by the preceding `check_ota` call can be installed, so a JSON-RPC caller cannot supply a download URL or digest. |
-| Archive extraction | Every member path is resolved against the target and rejected if it escapes it (CWE-22). The updater executable is excluded from OTA archives and preserved during the swap. |
+| Archive extraction | Every member path is resolved against the target and rejected if it escapes it (CWE-22). |
+| Updater currency | Every OTA archive ships `ota-updater`; `publish` refuses an archive without it. The application extracts that helper from the digest-verified archive into the staging directory and runs it from there, so each release is installed by its own updater and the swap replaces the installed helper. Archives without a helper fall back to a staged copy of the installed one, which is carried forward. If the staging directory cannot execute programs (`noexec`), the installed helper is started instead. Staging directories the updater could not delete (Windows locks a running executable) are purged before the next download once older than one hour. |
 | Staging | Download staging uses `tempfile.mkdtemp` (mode `0700` on POSIX) and is removed after install or failure. |
 | Atomicity | The previous installation is moved to a backup directory before extraction. Any failure restores it. If restoration itself fails, the backup is retained and its path reported to the user. |
 | Privilege | Elevation (UAC, `pkexec`, `osascript`) applies only to the file swap. The application is always relaunched as the invoking user, never from the elevated process. A refused elevation returns exit code `3` and the original installation keeps running. |
-| Preservation | Windows `unins000.*`, the per-user `config.json` and `api_key.protected` are outside the swap scope and survive every upgrade. |
+| Preservation | Windows `unins000.*`, the per-user `config.json` and `api_key.protected` are outside the swap scope and survive every upgrade. The installed `ota-updater` is kept in place only when the running helper is that installed copy. |
 
 Manifest signing (for example Ed25519) is not implemented. The current trust anchor is the GitHub release published by the repository's own workflow over HTTPS together with the SHA-256 digest; signing is recorded as a residual item in section 7.
 
@@ -138,6 +140,7 @@ The workflow token defaults to `contents: read`; only `publish` holds `contents:
 | OTA-05 | Application running with elevated rights after update | ISO 27001 A.8.2, CWE-250 | Elevated process never relaunches the application | `test_elevated_invocation_never_relaunches`, `test_privileged_install_relaunches_as_invoking_user` |
 | OTA-06 | Pre-release delivered to production | ISO 25010 Reliability | SemVer precedence; pre-releases published as not-latest | `test_parse_update_info_ignores_prerelease_of_installed_version`, `test_prerelease_sorts_below_release` |
 | OTA-07 | Credential loss on upgrade | ISO 27001 A.8.13 | Key store outside install scope; scoped `[InstallDelete]` | `test_ota_upgrade_preserves_user_config_and_protected_api_key`, `tests/test_install_uninstall_integrity.py` |
+| OTA-08 | Defective updater persisting across OTA upgrades | ISO 25010 Maintainability (Modifiability), ISO 27001 A.8.8 | Each archive ships and runs its own updater, which replaces the installed copy; publish blocks archives without it | `test_archive_updater_is_preferred`, `test_staged_helper_replaces_installed_updater`, `test_failed_install_restores_installed_updater` |
 | API-01 | Brute force of the API key | ASVS V2.2, NIST SP 800-63B | 10 failures per 60 s window block the caller for 60 s; buckets are partitioned by `Origin`, so one web origin cannot lock out the native POS integration | `test_failed_auth_rate_limiting`, `test_rate_limit_is_partitioned_by_origin` |
 | API-02 | Cross-origin Socket.IO hijacking | ASVS V3.4, ISO 27001 A.8.20 | Socket.IO transport applies the REST CORS allowlist; per-client replies are not broadcast | `test_cors_allowlist_enforcement` |
 | API-03 | Malformed parameters causing faults | ASVS V5.1, CWE-20 | Typed validation for idle-mode slots and timings, strict JSON boolean for BLE, bounded flash-preparation window | `test_idle_mode_rejects_malformed_values`, `test_ble_requires_json_boolean` |

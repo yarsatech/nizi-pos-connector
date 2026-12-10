@@ -18,6 +18,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -44,6 +46,9 @@ ProgressFn = Callable[[int, int], None]
 CancelledFn = Callable[[], bool]
 
 _CHUNK_SIZE = 64 * 1024
+# Download staging directories older than this are leftovers (on Windows the updater cannot
+# delete the directory it runs from) and are purged before the next download.
+_STALE_STAGING_AGE_S = 60 * 60
 
 
 class OtaError(RuntimeError):
@@ -113,6 +118,40 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _archive_member_named(zip_path: Path, name: str) -> Optional[zipfile.ZipInfo]:
+    """Return the shallowest file member of *zip_path* whose basename is *name*."""
+    with zipfile.ZipFile(zip_path) as zf:
+        matches = [
+            info for info in zf.infolist()
+            if not info.is_dir() and info.filename.replace("\\", "/").rsplit("/", 1)[-1] == name
+        ]
+    return min(matches, key=lambda info: info.filename.count("/")) if matches else None
+
+
+def stage_updater(staged: StagedUpdate, installed_updater: Path) -> Path:
+    """Place the OTA helper that will perform the swap in the staging directory.
+
+    The helper shipped in the verified archive is preferred, so updater fixes take effect
+    for the very release that ships them and the installed helper is replaced by the swap.
+    Archives without a helper fall back to a copy of the installed one. Running from the
+    staging directory also means the helper never has to overwrite its own executable.
+    """
+    installed_updater = Path(installed_updater)
+    dest = staged.staging_dir / installed_updater.name
+    try:
+        member = _archive_member_named(staged.zip_path, installed_updater.name)
+        if member is not None:
+            with zipfile.ZipFile(staged.zip_path) as zf, zf.open(member) as src, open(dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+    except (OSError, zipfile.BadZipFile):
+        member = None
+    if member is None:
+        shutil.copy2(installed_updater, dest)
+    if os.name == "posix":
+        os.chmod(dest, 0o755)
+    return dest
+
+
 def launch_updater(
     *,
     updater_exe: Path,
@@ -120,44 +159,59 @@ def launch_updater(
     installed_dir: Path,
     staged: StagedUpdate,
     log_file: Path,
-) -> None:
+) -> Path:
     """Spawn the detached OTA helper that swaps the installed files and relaunches the app.
 
-    On macOS the helper lives inside the bundle it replaces, so it is copied into the
-    staging directory and executed from there.
+    The helper runs from the staging directory (see :func:`stage_updater`). If the staged
+    copy cannot be executed (for example a ``noexec`` temporary filesystem), the installed
+    helper is used instead. Returns the path of the helper that was started.
     """
     installed_dir = Path(installed_dir)
     target_dir = resolve_ota_target_dir(installed_dir)
-    spawn_updater = Path(updater_exe)
-    spawn_cwd = installed_dir
-    if sys.platform.startswith("darwin") and target_dir != installed_dir:
-        staged_updater = staged.staging_dir / spawn_updater.name
-        shutil.copy2(spawn_updater, staged_updater)
-        os.chmod(staged_updater, 0o755)
-        spawn_updater = staged_updater
-        spawn_cwd = staged.staging_dir
+    args = [
+        "--target-dir",
+        str(target_dir),
+        "--update-zip",
+        str(staged.zip_path),
+        "--main-exe",
+        str(main_exe),
+        "--log-file",
+        str(log_file),
+        "--new-version",
+        staged.info.latest_version,
+    ]
 
-    popen_kwargs: dict = {"close_fds": True, "cwd": str(spawn_cwd)}
+    popen_kwargs: dict = {"close_fds": True}
     if os.name == "posix":
         # Survive termination of the frontend process group that requested the update.
         popen_kwargs["start_new_session"] = True
 
-    subprocess.Popen(
-        [
-            str(spawn_updater),
-            "--target-dir",
-            str(target_dir),
-            "--update-zip",
-            str(staged.zip_path),
-            "--main-exe",
-            str(main_exe),
-            "--log-file",
-            str(log_file),
-            "--new-version",
-            staged.info.latest_version,
-        ],
-        **popen_kwargs,
-    )
+    staged_updater = stage_updater(staged, Path(updater_exe))
+    try:
+        subprocess.Popen([str(staged_updater), *args], cwd=str(staged.staging_dir), **popen_kwargs)
+        return staged_updater
+    except OSError:
+        if target_dir != installed_dir:
+            # A macOS helper inside the bundle it replaces cannot perform the swap.
+            raise
+        subprocess.Popen([str(updater_exe), *args], cwd=str(installed_dir), **popen_kwargs)
+        return Path(updater_exe)
+
+
+def purge_stale_staging(temp_root: Optional[Path] = None, *, max_age_s: float = _STALE_STAGING_AGE_S) -> None:
+    """Remove download staging directories left behind by earlier updates."""
+    root = Path(temp_root or tempfile.gettempdir())
+    cutoff = time.time() - max_age_s
+    try:
+        candidates = list(root.glob(f"{OTA_TEMP_DIR_NAME}_*"))
+    except OSError:
+        return
+    for path in candidates:
+        try:
+            if path.is_dir() and path.stat().st_mtime < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            continue
 
 
 class OtaService:
@@ -245,6 +299,7 @@ class OtaService:
         Raises :class:`OtaCancelled` or :class:`OtaError`; the staging directory is removed
         on any failure.
         """
+        purge_stale_staging()
         staging_dir = Path(tempfile.mkdtemp(prefix=f"{OTA_TEMP_DIR_NAME}_"))
         staged = StagedUpdate(
             info=info,
@@ -311,14 +366,18 @@ class OtaService:
             self.discard(staged)
             raise OtaError(f"Installed executable not found: {', '.join(missing)}")
 
-        launch_updater(
-            updater_exe=updater_exe,
-            main_exe=main_exe,
-            installed_dir=installed_dir,
-            staged=staged,
-            log_file=self.log_file,
-        )
-        self.log(f"[install] updater launched for {staged.info.latest_version}")
+        try:
+            spawned = launch_updater(
+                updater_exe=updater_exe,
+                main_exe=main_exe,
+                installed_dir=installed_dir,
+                staged=staged,
+                log_file=self.log_file,
+            )
+        except OSError as err:
+            self.discard(staged)
+            raise OtaError(f"Could not start the updater: {err}") from err
+        self.log(f"[install] updater {spawned} launched for {staged.info.latest_version}")
 
     @staticmethod
     def discard(staged: StagedUpdate) -> None:

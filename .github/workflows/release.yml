@@ -108,8 +108,8 @@ jobs:
           Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $staging | Out-Null
           Copy-Item -Path "dist\NiziPOSConnector\*" -Destination $staging -Recurse -Force
-          # The installed ota-updater.exe performs the swap and is preserved in place.
-          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $staging "ota-updater.exe")
+          # ota-updater.exe ships in the archive: the app runs it from the download staging
+          # directory and the swap replaces the installed copy.
           Compress-Archive -Path (Join-Path $staging "*") -DestinationPath $zipName -Force
 
           $sha = (Get-FileHash -Algorithm SHA256 $zipName).Hash.ToLower()
@@ -185,7 +185,7 @@ jobs:
           STAGING="${RUNNER_TEMP}/nizi_pos_ota_staging"
           rm -rf "$STAGING" && mkdir -p "$STAGING"
           cp -a dist/NiziPOSConnector/. "$STAGING"/
-          rm -f "$STAGING/ota-updater"
+          # ota-updater ships in the archive; the app runs it from the download staging directory.
           # Symlinks are stored dereferenced: the updater extracts with zipfile, which restores
           # POSIX modes but cannot recreate links.
           (cd "$STAGING" && zip -qr -X "$GITHUB_WORKSPACE/$ZIP_NAME" .)
@@ -271,8 +271,7 @@ jobs:
           STAGING="${RUNNER_TEMP}/nizi_pos_ota_staging"
           rm -rf "$STAGING" && mkdir -p "$STAGING"
           ditto dist/NiziPOSConnector.app "$STAGING/NiziPOSConnector.app"
-          # The installed ota-updater performs the swap and is carried forward by it.
-          rm -f "$STAGING/NiziPOSConnector.app/Contents/MacOS/ota-updater"
+          # Contents/MacOS/ota-updater ships in the archive; the app runs it from staging.
           ditto -c -k --sequesterRsrc --keepParent "$STAGING/NiziPOSConnector.app" "$ZIP_NAME"
           SHA="$(shasum -a 256 "$ZIP_NAME" | cut -d' ' -f1)"
           printf '{"version":"%s","sha256":"%s","zip_asset_name":"%s"}' \
@@ -315,6 +314,12 @@ jobs:
             expected=$(python3 -c "import json;print(json.load(open('manifest-$os.json'))['sha256'])")
             actual=$(find . -name "$zip_name" -exec sha256sum {} \; | cut -d' ' -f1)
             test -n "$actual" && test "$actual" = "$expected" || { echo "::error::$os manifest/archive mismatch"; exit 1; }
+            # Each archive must carry the updater that will perform its own installation.
+            python3 - "$(find . -name "$zip_name" | head -1)" <<'PY' || { echo "::error::$os archive lacks ota-updater"; exit 1; }
+          import sys, zipfile
+          names = {n.replace("\\", "/").rsplit("/", 1)[-1] for n in zipfile.ZipFile(sys.argv[1]).namelist()}
+          sys.exit(0 if names & {"ota-updater", "ota-updater.exe"} else 1)
+          PY
           done
 
       - name: Create draft release

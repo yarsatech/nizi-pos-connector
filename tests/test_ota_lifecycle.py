@@ -281,7 +281,7 @@ class TestOtaLifecycleEngine(unittest.TestCase):
 
         self.assertTrue(_is_macos_bundle_writable(str(target_app)))
 
-        # Build a clean v2.2.0 .app ZIP (excluding ota-updater just like macos-release.yml)
+        # Build a v2.2.0 .app ZIP without ota-updater (pre-2.2.0 archive layout): the helper is carried forward
         new_stage = self.config_dir / "new_stage"
         new_app = new_stage / "NiziPOSConnector.app"
         (new_app / "Contents" / "MacOS").mkdir(parents=True)
@@ -360,6 +360,16 @@ class TestOtaLifecycleEngine(unittest.TestCase):
             self.assertTrue(_preserve_installed_entry("ota-updater", "ota-updater", False))
             self.assertFalse(_preserve_installed_entry("unins000.exe", "ota-updater", False))
 
+        # A helper running from the download staging directory replaces the installed copy;
+        # the uninstaller is kept regardless.
+        with patch("ota.ota_updater.sys.platform", "win32"):
+            self.assertFalse(
+                _preserve_installed_entry("ota-updater.exe", "ota-updater.exe", False, preserve_updater=False)
+            )
+            self.assertTrue(
+                _preserve_installed_entry("unins000.exe", "ota-updater.exe", False, preserve_updater=False)
+            )
+
 
 
 class TestOtaUpdaterProcess(unittest.TestCase):
@@ -404,7 +414,7 @@ class TestOtaUpdaterProcess(unittest.TestCase):
             *extra,
         ]
 
-    def _run(self, *extra, **patches):
+    def _run(self, *extra, executable=None, **patches):
         defaults = {
             "_terminate_running_app": MagicMock(),
             "_restart_app": MagicMock(),
@@ -416,7 +426,8 @@ class TestOtaUpdaterProcess(unittest.TestCase):
         defaults.update(patches)
         ctx = [patch(f"ota.ota_updater.{name}", mock) for name, mock in defaults.items()]
         ctx.append(patch.object(sys, "argv", self._argv(*extra)))
-        ctx.append(patch.object(sys, "executable", str(self.target / f"ota-updater{_EXE_SUFFIX}")))
+        running = executable or (self.target / f"ota-updater{_EXE_SUFFIX}")
+        ctx.append(patch.object(sys, "executable", str(running)))
         for c in ctx:
             c.start()
         try:
@@ -446,6 +457,42 @@ class TestOtaUpdaterProcess(unittest.TestCase):
         mocks["_restart_app"].assert_called_once()
         # The download staging directory is removed once consumed.
         self.assertFalse(self.download_dir.exists())
+
+    def _staged_helper(self):
+        """Path of a helper running from the download staging directory, as the app launches it."""
+        helper = self.download_dir / f"ota-updater{_EXE_SUFFIX}"
+        helper.write_bytes(b"STAGED_UPDATER")
+        return helper
+
+    def _add_archive_updater(self, data=b"NEW_UPDATER"):
+        with zipfile.ZipFile(self.zip_path, "a") as zf:
+            zf.writestr(f"ota-updater{_EXE_SUFFIX}", data)
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
+    def test_staged_helper_replaces_installed_updater(self):
+        self._add_archive_updater()
+        rc, _ = self._run(executable=self._staged_helper())
+        self.assertEqual(rc, 0)
+        self.assertEqual((self.target / f"ota-updater{_EXE_SUFFIX}").read_bytes(), b"NEW_UPDATER")
+        self.assertEqual((self.target / "unins000.exe").read_bytes(), b"INNO_UNINSTALLER")
+        self.assertEqual((self.target / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"NEW_MAIN")
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
+    def test_archive_without_updater_keeps_installed_updater(self):
+        rc, _ = self._run(executable=self._staged_helper())
+        self.assertEqual(rc, 0)
+        self.assertEqual((self.target / f"ota-updater{_EXE_SUFFIX}").read_bytes(), b"INSTALLED_UPDATER")
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
+    def test_failed_install_restores_installed_updater(self):
+        self._add_archive_updater()
+        rc, _ = self._run(
+            executable=self._staged_helper(),
+            _copy_entry_preserving_symlinks=MagicMock(side_effect=OSError("disk full")),
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual((self.target / f"ota-updater{_EXE_SUFFIX}").read_bytes(), b"INSTALLED_UPDATER")
+        self.assertEqual((self.target / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"OLD_MAIN")
 
     def test_elevated_invocation_never_relaunches(self):
         apply = MagicMock(return_value=0)

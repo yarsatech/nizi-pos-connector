@@ -65,15 +65,33 @@ def _show_error_box(text: str, caption: str = OTA_HELPER_CAPTION):
             pass
 
 
-def _preserve_installed_entry(entry: str, updater_exe_name_lower: str, is_mac_bundle: bool) -> bool:
+def _preserve_installed_entry(
+    entry: str, updater_exe_name_lower: str, is_mac_bundle: bool, *, preserve_updater: bool = True
+) -> bool:
+    """True for installed entries the swap must leave in place.
+
+    The Inno Setup uninstaller (``unins*``) is always kept. The updater is kept only while it
+    runs from inside the install directory and therefore cannot replace its own executable;
+    a helper running from the download staging directory replaces the installed copy.
+    """
     if is_mac_bundle:
         return False
     lower = entry.lower()
     if lower == updater_exe_name_lower:
-        return True
+        return preserve_updater
     if sys.platform.startswith("win") and lower.startswith("unins"):
         return True
     return False
+
+
+def _is_within(path: str, directory: str) -> bool:
+    """True when *path* resolves inside *directory* (case-insensitive on Windows)."""
+    try:
+        path_abs = os.path.normcase(os.path.realpath(path))
+        dir_abs = os.path.normcase(os.path.realpath(directory))
+        return os.path.commonpath([path_abs, dir_abs]) == dir_abs
+    except ValueError:  # different drives on Windows
+        return False
 
 
 def _safe_delete_entry(path: str):
@@ -495,10 +513,17 @@ def _terminate_running_app(target_dir: str, updater_exe_name: str) -> None:
         logger.warning("Failed to terminate app processes: %s", e)
 
 
-def _restore_backup(target_dir: str, backup_dir: str, updater_exe_name_lower: str, is_mac_bundle: bool) -> None:
+def _restore_backup(
+    target_dir: str,
+    backup_dir: str,
+    updater_exe_name_lower: str,
+    is_mac_bundle: bool,
+    *,
+    preserve_updater: bool = True,
+) -> None:
     """Remove partially installed files and move the backup back into *target_dir*."""
     for entry in os.listdir(target_dir):
-        if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle):
+        if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle, preserve_updater=preserve_updater):
             continue
         _safe_delete_entry(os.path.join(target_dir, entry))
     for entry in os.listdir(backup_dir):
@@ -520,6 +545,7 @@ def _apply_update(
     updater_exe_name = os.path.basename(sys.executable)
     updater_exe_name_lower = updater_exe_name.lower()
     is_mac_bundle = _is_macos_app_bundle(target_dir)
+    preserve_updater = _is_within(sys.executable, target_dir)
     console_user = _get_console_user() if is_mac_bundle else None
     # Moving an open log file on Windows raises WinError 32, so it is never backed up.
     log_file_abs = os.path.abspath(log_file) if log_file else None
@@ -554,7 +580,7 @@ def _apply_update(
         backup_dir = tempfile.mkdtemp(prefix=INSTALL_BACKUP_DIR_PREFIX)
         logger.info("Backing up current install to: %s", backup_dir)
         for entry in os.listdir(target_dir):
-            if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle):
+            if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle, preserve_updater=preserve_updater):
                 continue
             src = os.path.join(target_dir, entry)
             if log_file_abs and os.path.abspath(src).lower() == log_file_abs.lower():
@@ -563,19 +589,22 @@ def _apply_update(
 
         logger.info("Installing new files into: %s", target_dir)
         for entry in os.listdir(app_root):
-            # Never overwrite the running updater or the Inno Setup uninstaller.
-            if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle):
+            # Never overwrite a running in-place updater or the Inno Setup uninstaller.
+            if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle, preserve_updater=preserve_updater):
                 continue
             _copy_entry_preserving_symlinks(os.path.join(app_root, entry), os.path.join(target_dir, entry))
 
+        # Archives built before the updater shipped in OTA bundles lack it: carry it forward.
+        updater_rel = os.path.join("Contents", "MacOS", updater_exe_name) if is_mac_bundle else updater_exe_name
+        new_updater = os.path.join(target_dir, updater_rel)
+        old_updater = os.path.join(backup_dir, updater_rel)
+        if not os.path.exists(new_updater) and os.path.exists(old_updater):
+            os.makedirs(os.path.dirname(new_updater), exist_ok=True)
+            shutil.copy2(old_updater, new_updater)
+        if os.name == "posix" and os.path.isfile(new_updater):
+            os.chmod(new_updater, 0o755)
+
         if is_mac_bundle:
-            # The OTA archive excludes ota-updater; carry the existing helper forward.
-            new_updater = os.path.join(target_dir, "Contents", "MacOS", updater_exe_name)
-            old_updater = os.path.join(backup_dir, "Contents", "MacOS", updater_exe_name)
-            if not os.path.exists(new_updater) and os.path.exists(old_updater):
-                os.makedirs(os.path.dirname(new_updater), exist_ok=True)
-                shutil.copy2(old_updater, new_updater)
-                os.chmod(new_updater, 0o755)
             _finalize_macos_bundle(target_dir, console_user=console_user)
 
         if not os.path.exists(main_exe_path):
@@ -595,7 +624,9 @@ def _apply_update(
         _show_error_box(str(e))
         if backup_dir and os.path.isdir(backup_dir):
             try:
-                _restore_backup(target_dir, backup_dir, updater_exe_name_lower, is_mac_bundle)
+                _restore_backup(
+                    target_dir, backup_dir, updater_exe_name_lower, is_mac_bundle, preserve_updater=preserve_updater
+                )
                 if is_mac_bundle:
                     _finalize_macos_bundle(target_dir, console_user=console_user)
                 shutil.rmtree(backup_dir, ignore_errors=True)

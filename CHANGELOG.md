@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Manifests are accepted only over HTTPS with a 64-hex SHA-256 digest; archives failing verification are deleted from staging.
   - The JSON-RPC `install_ota` method takes no parameters and installs only the update found by the preceding `check_ota`, removing caller-controlled download URLs.
   - The updater backs up the installation, rolls back on failure, retains the backup if rollback fails, and never relaunches the application from an elevated process. Refused elevation exits with code `3` and leaves the installation unchanged.
+  - OTA archives ship `ota-updater`; the application runs the helper from the verified archive, so each release is installed by its own updater and the installed helper is replaced. Publishing refuses archives without it. Installations upgraded from 2.1.x receive the new helper on their first OTA update after 2.2.0.
 - **Local API Hardening (OWASP ASVS V2.2 / V3.4 / V5.1 / V7.4):**
   - Failed-auth throttling is partitioned by caller origin, preventing a hostile page or extension from locking out the native POS integration.
   - The Socket.IO transport enforces the REST CORS allowlist; connection state and command results are sent only to the requesting client.

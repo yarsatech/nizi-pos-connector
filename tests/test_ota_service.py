@@ -1,9 +1,12 @@
 """UI-agnostic OTA pipeline: check caching, SHA-256 verification, cancellation, install hand-off (ISO/IEC 27001 A.8.32, OWASP ASVS V10/V12)."""
 
 import hashlib
+import os
 import sys
 import tempfile
+import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,7 +18,9 @@ from ota.service import (
     StagedUpdate,
     default_manifest_asset_name,
     launch_updater,
+    purge_stale_staging,
     resolve_ota_target_dir,
+    stage_updater,
 )
 
 PAYLOAD = b"OTA-ARCHIVE-BYTES" * 64
@@ -179,6 +184,115 @@ class TestInstallHandOff(unittest.TestCase):
                 service.install(staged, installed_dir=root)
             cmd = popen.call_args[0][0]
             self.assertEqual(cmd[cmd.index("--update-zip") + 1], str(staging / "update.zip"))
+
+
+class TestUpdaterStaging(unittest.TestCase):
+    """The helper that performs an update comes from the verified archive when it ships one."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.ext = ".exe" if sys.platform.startswith("win") else ""
+        self.installed = self.root / "install"
+        self.installed.mkdir()
+        self.updater = self.installed / f"ota-updater{self.ext}"
+        self.updater.write_bytes(b"INSTALLED_UPDATER")
+        self.main_exe = self.installed / f"NiziPOSConnector{self.ext}"
+        self.main_exe.write_bytes(b"MAIN")
+        self.staging = self.root / "staging"
+        self.staging.mkdir()
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _staged(self, members):
+        zip_path = self.staging / "update.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for name, data in members.items():
+                zf.writestr(name, data)
+        return StagedUpdate(
+            info=UpdateInfo("2.3.0", "https://example.com/u.zip", PAYLOAD_SHA),
+            staging_dir=self.staging,
+            zip_path=zip_path,
+        )
+
+    def test_archive_updater_is_preferred(self):
+        staged = self._staged({f"ota-updater{self.ext}": b"NEW_UPDATER", f"NiziPOSConnector{self.ext}": b"NEW"})
+        dest = stage_updater(staged, self.updater)
+        self.assertEqual(dest, self.staging / self.updater.name)
+        self.assertEqual(dest.read_bytes(), b"NEW_UPDATER")
+        if os.name == "posix":
+            self.assertTrue(os.access(dest, os.X_OK))
+
+    def test_bundle_updater_is_found_inside_app(self):
+        staged = self._staged({
+            "NiziPOSConnector.app/Contents/MacOS/ota-updater": b"BUNDLE_UPDATER",
+            "NiziPOSConnector.app/Contents/Resources/ota-updater/readme": b"decoy",
+        })
+        dest = stage_updater(staged, self.root / "ota-updater")
+        self.assertEqual(dest.read_bytes(), b"BUNDLE_UPDATER")
+
+    def test_archive_without_updater_falls_back_to_installed(self):
+        staged = self._staged({f"NiziPOSConnector{self.ext}": b"NEW"})
+        self.assertEqual(stage_updater(staged, self.updater).read_bytes(), b"INSTALLED_UPDATER")
+
+    def test_unreadable_archive_falls_back_to_installed(self):
+        staged = self._staged({})
+        staged.zip_path.write_bytes(b"not a zip")
+        self.assertEqual(stage_updater(staged, self.updater).read_bytes(), b"INSTALLED_UPDATER")
+
+    def test_launch_runs_staged_helper_from_staging_directory(self):
+        staged = self._staged({f"ota-updater{self.ext}": b"NEW_UPDATER"})
+        with patch("ota.service.sys.platform", "linux"), patch("ota.service.subprocess.Popen") as popen:
+            spawned = launch_updater(
+                updater_exe=self.updater, main_exe=self.main_exe, installed_dir=self.installed,
+                staged=staged, log_file=self.root / "ota.log",
+            )
+        self.assertEqual(spawned, self.staging / self.updater.name)
+        self.assertEqual(Path(popen.call_args[0][0][0]), spawned)
+        self.assertEqual(popen.call_args[1]["cwd"], str(self.staging))
+
+    def test_launch_falls_back_when_staging_is_not_executable(self):
+        staged = self._staged({f"ota-updater{self.ext}": b"NEW_UPDATER"})
+        popen = MagicMock(side_effect=[PermissionError("noexec"), MagicMock()])
+        with patch("ota.service.sys.platform", "linux"), patch("ota.service.subprocess.Popen", popen):
+            spawned = launch_updater(
+                updater_exe=self.updater, main_exe=self.main_exe, installed_dir=self.installed,
+                staged=staged, log_file=self.root / "ota.log",
+            )
+        self.assertEqual(spawned, self.updater)
+        self.assertEqual(popen.call_args_list[1][1]["cwd"], str(self.installed))
+
+    def test_install_reports_unstartable_updater(self):
+        staged = self._staged({})
+        service = OtaService(github_repo="o/r", current_version="2.2.0", config_dir=self.root)
+        with patch("ota.service.launch_updater", side_effect=PermissionError("denied")):
+            with self.assertRaises(OtaError):
+                service.install(staged, installed_dir=self.installed)
+        self.assertFalse(self.staging.exists())
+
+
+class TestStaleStagingPurge(unittest.TestCase):
+
+    def test_only_old_ota_directories_are_removed(self):
+        from config import OTA_TEMP_DIR_NAME
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old = root / f"{OTA_TEMP_DIR_NAME}_old"
+            fresh = root / f"{OTA_TEMP_DIR_NAME}_fresh"
+            unrelated = root / "other_old"
+            for d in (old, fresh, unrelated):
+                d.mkdir()
+            past = time.time() - 2 * 60 * 60
+            os.utime(old, (past, past))
+            os.utime(unrelated, (past, past))
+
+            purge_stale_staging(root)
+
+            self.assertFalse(old.exists())
+            self.assertTrue(fresh.exists())
+            self.assertTrue(unrelated.exists())
 
 
 if __name__ == "__main__":
