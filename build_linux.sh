@@ -39,6 +39,8 @@ if [ -z "$APP_VERSION" ]; then
     echo "Example: ./build_linux.sh all 1.2.3"
     exit 1
 fi
+# build.spec stamps the bundled config.json from NIZI_BUILD_VERSION.
+export NIZI_BUILD_VERSION="${NIZI_BUILD_VERSION:-$APP_VERSION}"
 
 # Package-format versions: a SemVer pre-release ("2.3.0-rc.1") must sort below its
 # release, which Debian expresses with "~" and RPM/pacman with "~" or "_" respectively.

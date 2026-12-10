@@ -1,0 +1,168 @@
+# OTA, Versioning and VAPT Engineering Handoff
+
+This specification records the architecture of the Nizi POS Connector over-the-air (OTA) update subsystem, the release and versioning contract, API key continuity across upgrades, and the security controls that close the VAPT baseline findings (NIZI-004, NIZI-005, NIZI-009). It is the reference for engineers maintaining the release pipeline and for auditors verifying controls against ISO/IEC 27001:2022, ISO/IEC 25010:2023, ISO/IEC 29119 and OWASP ASVS v4.0.3.
+
+---
+
+## 1. Repository and Submodule Architecture
+
+| Component | Location | Responsibility |
+| :--- | :--- | :--- |
+| Desktop service | repository root | Flask/Socket.IO API on `127.0.0.1:9121`, UART device manager, PyQt6 tray UI, OTA client and updater. |
+| macOS frontend | `macos/NiziPOSConnectorApp` | SwiftUI application. Spawns the Python backend with `--headless` and communicates over line-delimited JSON-RPC on stdio (`backend_rpc.py`). |
+| Web dashboard | `static/` | Diagnostic dashboard served by `web_server.py`. |
+| Browser extension | `extension/` (git submodule) | Chrome/Firefox extension for merchant payment pages. Released independently; the superproject pins an exact commit. |
+
+The submodule pointer must reference a commit published on the extension remote before the superproject is merged or tagged; an unpublished pointer cannot be checked out by any consumer of the repository.
+
+## 2. Naming Standard
+
+| Context | Canonical form | Example |
+| :--- | :--- | :--- |
+| Application display name | Nizi POS Connector | Window titles, installer, dialogs, extension copy referring to the desktop app |
+| Hardware | NiziPOS | "No NiziPOS devices found" |
+| Binary and package prefix | `NiziPOSConnector` | `NiziPOSConnector.exe`, `NiziPOSConnector-win-ota-2.2.0.zip` |
+| Build environment variables | `NIZI_BUILD_VERSION`, `NIZI_POS_CONNECTOR_GITHUB_REPO` | Set by `release.yml` |
+| Per-user data directory | `Yarsa Tech/Nizi POS Connector` (Windows), `Nizi POS Connector` (macOS, Linux) | Resolved through `platformdirs` |
+
+## 3. Versioning Contract
+
+- Release versions follow Semantic Versioning 2.0.0. Tags take the form `vMAJOR.MINOR.PATCH[-PRERELEASE]`.
+- `ota/versioning.py` is the single comparison implementation for application and firmware versions. Pre-release versions sort below their release (`2.3.0-rc.1 < 2.3.0`), build metadata is ignored, and trailing zero components are insignificant (`2.3 == 2.3.0`).
+- An unparseable installed version compares as `0.0.0`, so a corrupted version string always resolves to "update available" rather than suppressing updates.
+- Platform package formats receive a normalised version: Debian and RPM replace `-` with `~` so pre-releases sort below the release; pacman replaces `-` with `_`; macOS bundles use the numeric core only.
+
+## 4. OTA Architecture
+
+### 4.1 Components
+
+| Module | Layer | Responsibility |
+| :--- | :--- | :--- |
+| `ota/repository.py` | Resolution | Normalises `owner/name`, HTTPS and SSH repository references; derives the repository from `git remote origin` for source runs. No third-party dependencies. |
+| `ota/github.py` | Discovery | Queries `/releases/latest`, downloads the platform manifest and validates it (`parse_update_info`). |
+| `ota/service.py` | Domain | `OtaService`: `check`, `download`, `install`, `discard`. UI-agnostic; used by both the PyQt presenter and the JSON-RPC backend. Raises `OtaError` / `OtaCancelled`. |
+| `ota/update_manager.py` | Presentation (PyQt6) | Background check worker, prompt, progress dialog and cancellation. Contains no download or verification logic. |
+| `backend_rpc.py` | Presentation (SwiftUI) | `check_ota` and `install_ota` RPC methods over a process-wide `OtaService`. |
+| `ota/ota_updater.py` | Installer | Standalone executable that swaps the installation in place with backup, rollback and privilege elevation. |
+
+### 4.2 Repository Resolution
+
+`Config.github_repo` resolves in the following order; the first non-empty value applies:
+
+1. Environment variable `NIZI_POS_CONNECTOR_GITHUB_REPO`.
+2. `github_repo` in the per-user `config.json`.
+3. `github_repo` in the bundled distribution `config.json`.
+4. Source runs only (not frozen): the `origin` remote of the working tree.
+
+The tracked repository-root `config.json` carries an empty `github_repo`. `build.spec` writes a stamped copy to `build/dist-config/config.json` containing `NIZI_BUILD_VERSION` and the resolved repository, and bundles that copy. Forks therefore publish OTA updates from their own releases without source changes, and the repository name is no longer a fixed constant.
+
+When no repository resolves, OTA is disabled and the application logs the condition; no network request is issued.
+
+### 4.3 Update Sequence
+
+```mermaid
+sequenceDiagram
+    participant UI as PyQt6 / SwiftUI
+    participant S as OtaService
+    participant GH as GitHub Releases
+    participant U as ota-updater
+    UI->>S: check()
+    S->>GH: GET /releases/latest, manifest-<platform>.json
+    GH-->>S: version, sha256, zip_asset_name
+    S-->>UI: UpdateInfo (cached as pending)
+    UI->>S: download(pending)
+    S->>GH: GET OTA zip (HTTPS)
+    S->>S: SHA-256 verify; delete staging on mismatch
+    UI->>S: install(staged)
+    S->>U: launch with --target-dir --update-zip
+    UI->>UI: disconnect device, exit
+    U->>U: elevate if target not writable
+    U->>U: backup, extract (zip-slip checked), swap
+    U-->>U: rollback from backup on failure
+    U->>UI: relaunch as invoking user
+```
+
+### 4.4 Integrity and Trust Controls
+
+| Control | Implementation |
+| :--- | :--- |
+| Transport | Manifest and archive URLs must use `https://`; plain HTTP manifests are rejected. |
+| Integrity | The manifest digest must be 64 hexadecimal characters. The archive is hashed after download and discarded on mismatch. |
+| Parameter isolation | `install_ota` accepts no parameters. Only the update discovered by the preceding `check_ota` call can be installed, so a JSON-RPC caller cannot supply a download URL or digest. |
+| Archive extraction | Every member path is resolved against the target and rejected if it escapes it (CWE-22). The updater executable is excluded from OTA archives and preserved during the swap. |
+| Staging | Download staging uses `tempfile.mkdtemp` (mode `0700` on POSIX) and is removed after install or failure. |
+| Atomicity | The previous installation is moved to a backup directory before extraction. Any failure restores it. If restoration itself fails, the backup is retained and its path reported to the user. |
+| Privilege | Elevation (UAC, `pkexec`, `osascript`) applies only to the file swap. The application is always relaunched as the invoking user, never from the elevated process. A refused elevation returns exit code `3` and the original installation keeps running. |
+| Preservation | Windows `unins000.*`, the per-user `config.json` and `api_key.protected` are outside the swap scope and survive every upgrade. |
+
+Manifest signing (for example Ed25519) is not implemented. The current trust anchor is the GitHub release published by the repository's own workflow over HTTPS together with the SHA-256 digest; signing is recorded as a residual item in section 7.
+
+### 4.5 Updater Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Update applied. |
+| `1` | Update failed; previous version restored (or backup retained and reported). |
+| `3` | Elevation refused or unavailable; no files changed. |
+
+## 5. Release Pipeline
+
+`.github/workflows/release.yml` replaces the former per-platform release workflows.
+
+| Job | Function |
+| :--- | :--- |
+| `metadata` | Validates the version as SemVer. Tag pushes publish; `workflow_dispatch` builds `0.0.0-dev.<run>` artifacts without publishing. A version containing `-` is marked as a pre-release. |
+| `build-windows`, `build-linux`, `build-macos` | Run the full unit suite, build installers, create the OTA archive and `manifest-<platform>.json`, and upload artifacts. Each exports `NIZI_BUILD_VERSION` and `NIZI_POS_CONNECTOR_GITHUB_REPO` (the workflow's own repository). |
+| `publish` | Verifies every manifest digest against its archive, creates a draft release, uploads archives and installers before manifests, then publishes. Pre-releases are published with `--latest=false`, so `/releases/latest` never offers a pre-release to production clients. |
+
+The workflow token defaults to `contents: read`; only `publish` holds `contents: write`.
+
+## 6. API Key Continuity
+
+| Aspect | Specification |
+| :--- | :--- |
+| Storage | `api_key.protected` in the per-user data directory. Windows: DPAPI (`CryptProtectData`). macOS and Linux: file created atomically with mode `0600`. |
+| Installer upgrades | `[InstallDelete]` in `win_setup.iss` is scoped to `{app}\*`. `%LOCALAPPDATA%` is never cleared on install, so the active key survives reinstall and upgrade. Only the uninstaller removes per-user data. |
+| OTA upgrades | The updater writes only inside the installation directory; the key store is untouched. |
+| Custom keys | `CUSTOM_API_KEY_MIN_LEN = 16`, `CUSTOM_API_KEY_MAX_LEN = 128` (`security.py`). Validation additionally enforces Shannon entropy, rejects ascending/descending runs and periodic repetition, and requires mixed character classes. `validate_custom_api_key` is the single enforcement point, reached from the PyQt dialog and from the `set_custom_api_key` JSON-RPC method used by the SwiftUI sheet; both frontends display the same bounds. |
+| Legacy static key | No static or shared key is embedded in source or binaries. Installations migrating from v2.1.0 configure their existing integration key manually as a custom key; the 128-character upper bound accommodates SHA-512 hex keys. |
+
+## 7. VAPT Control Matrix
+
+| ID | Threat | Standard | Control | Verification |
+| :--- | :--- | :--- | :--- | :--- |
+| OTA-01 | Tampered or substituted update archive | ISO 27001 A.8.32, CWE-494, ASVS V10.3 | HTTPS-only manifest, SHA-256 verification, staging deletion on mismatch | `test_download_rejects_digest_mismatch_and_cleans_staging`, `test_parse_update_info_rejects_invalid_digest_and_plain_http` |
+| OTA-02 | Caller-supplied update URL over JSON-RPC | ASVS V5.1, CWE-20 | `install_ota` parameterless; installs only the checked update | `test_install_ota_ignores_caller_supplied_urls`, `test_install_ota_requires_prior_check` |
+| OTA-03 | Zip-slip path traversal | CWE-22, ASVS V12.3 | Member path containment check before extraction | `test_zip_slip_vulnerability_defense` |
+| OTA-04 | Partial install leaves unusable application | ISO 25010 Reliability (Recoverability) | Backup, swap, rollback; backup retained on rollback failure | `test_failed_install_rolls_back_previous_version`, `test_failed_rollback_preserves_backup` |
+| OTA-05 | Application running with elevated rights after update | ISO 27001 A.8.2, CWE-250 | Elevated process never relaunches the application | `test_elevated_invocation_never_relaunches`, `test_privileged_install_relaunches_as_invoking_user` |
+| OTA-06 | Pre-release delivered to production | ISO 25010 Reliability | SemVer precedence; pre-releases published as not-latest | `test_parse_update_info_ignores_prerelease_of_installed_version`, `test_prerelease_sorts_below_release` |
+| OTA-07 | Credential loss on upgrade | ISO 27001 A.8.13 | Key store outside install scope; scoped `[InstallDelete]` | `test_ota_upgrade_preserves_user_config_and_protected_api_key`, `tests/test_install_uninstall_integrity.py` |
+| API-01 | Brute force of the API key | ASVS V2.2, NIST SP 800-63B | 10 failures per 60 s window block the caller for 60 s; buckets are partitioned by `Origin`, so one web origin cannot lock out the native POS integration | `test_failed_auth_rate_limiting`, `test_rate_limit_is_partitioned_by_origin` |
+| API-02 | Cross-origin Socket.IO hijacking | ASVS V3.4, ISO 27001 A.8.20 | Socket.IO transport applies the REST CORS allowlist; per-client replies are not broadcast | `test_cors_allowlist_enforcement` |
+| API-03 | Malformed parameters causing faults | ASVS V5.1, CWE-20 | Typed validation for idle-mode slots and timings, strict JSON boolean for BLE, bounded flash-preparation window | `test_idle_mode_rejects_malformed_values`, `test_ble_requires_json_boolean` |
+| API-04 | Information disclosure through errors | ASVS V7.4, CWE-209 | Generic image processing error; details logged locally | `test_image_errors_do_not_echo_exception_text` |
+| NIZI-004 | UART command injection | ASVS V5, ISO 27001 A.8.2 | Pre-serial frame validation, verb allowlist, 4096-character / 8-field frame bound, admin verbs excluded from network APIs | `test_nizi_004_raw_command_deprecation`, `test_api_command_sanitization` |
+| NIZI-005 | Binary planting in a user-writable path | CWE-732, ISO 27001 A.8.2 | Administrative per-machine install in Program Files with `users-readexec` ACLs; fixed install directory | `test_windows_inno_setup_installer_specification` |
+| NIZI-009 | Forged payment completion | CWE-345, ISO 27001 A.8.26 | Session-bound payment state machine in the extension core; no substring fallbacks | `test_nizi_009_core_anti_forgery_state_machine`, `test_nizi_009_all_site_adapters_exact_code_mapping_and_zero_fallbacks` |
+| EXT-01 | Payment send blocked by local back-off | ISO 25010 Reliability (Availability) | Extension back-off (401/429) applies to background polling only; cashier-initiated sends always reach the app; `Retry-After` capped at 5 minutes | Extension `background.js` review; manual verification |
+
+## 8. Residual Items
+
+| Item | Rationale | Disposition |
+| :--- | :--- | :--- |
+| Signed release manifests | SHA-256 over HTTPS authenticates content against the release but not the publisher identity independently of GitHub. | Deferred by decision; candidate scheme is an Ed25519 key with the public key embedded at build time. |
+| Serial I/O on the PyQt GUI thread | Device commands issued from slots block the event loop for the command timeout. | Scheduled refactor to a worker thread shared with `backend_rpc.py`. |
+| Socket.IO client loaded from a CDN | The dashboard script has no Subresource Integrity attribute. | Vendor the client into `static/` or add an SRI hash. |
+| Compilation of the SwiftUI frontend | `build_mac.sh` compiles `macos/NiziPOSConnectorApp` only in the `build-macos` release job; `ci.yml` does not build it. | Add a `swift build` step to the macOS leg of `ci.yml`. |
+| Extension tests in CI | Workflows check out the repository without submodules, so the NIZI-009 tests are skipped in CI. | Enable `submodules: true` on `actions/checkout` once the pinned extension commit is published on the extension remote. |
+
+## 9. Verification Procedure
+
+```powershell
+.\venv\Scripts\python.exe -m unittest discover -s tests
+```
+
+The suite must report zero failures. Tests that require the extension submodule are skipped when it is not checked out; run `git submodule update --init` before an audit run so the NIZI-009 tests execute.
+
+Related documents: [ISO_COMPLIANCE_AND_VAPT.md](./ISO_COMPLIANCE_AND_VAPT.md), [BUILD_GUIDE.md](./BUILD_GUIDE.md), [API_DOCUMENTATION.md](./API_DOCUMENTATION.md).

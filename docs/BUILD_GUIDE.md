@@ -19,7 +19,14 @@ Compile **Nizi POS Connector** into a standalone executable for Windows, macOS, 
 
 ## Distribution metadata
 
-Repo-root **`config.json`** (distribution metadata) holds app name, author, version, embedded `github_repo` for OTA, main/updater exe names, and OTA folder prefixes. CI updates `version` and `github_repo` on release builds. It is bundled by PyInstaller next to the executable. This is not the same file as the per-user `config.json` under the OS app data directory.
+Repo-root **`config.json`** (distribution metadata) holds app name, author, version, main/updater exe names, and OTA folder prefixes. Its `github_repo` is intentionally empty. At build time `build.spec` writes a stamped copy to `build/dist-config/config.json` and bundles that copy:
+
+| Field | Source (first non-empty) |
+| :--- | :--- |
+| `version` | `NIZI_BUILD_VERSION`, then `config.json`, then `0.0.0` |
+| `github_repo` | `NIZI_POS_CONNECTOR_GITHUB_REPO`, then `config.json`, then the `origin` remote |
+
+The release workflow sets both variables, so a fork's builds update from the fork's own releases. This is not the same file as the per-user `config.json` under the OS app data directory.
 
 For **Inno Setup**, keep this **`config.json`** as **single-line JSON** (or ensure the first line contains `"version":"…"`) so the compiler can read `AppVersion`.
 
@@ -29,7 +36,7 @@ Verify the codebase functionality before packaging:
 
 ```bash
 # Run all tests using unittest discovery
-python -m unittest discover -s tests -p "test_*.py" -v
+python -m unittest discover -s tests -v
 
 # Or run specific test modules
 python tests/test_device_manager.py
@@ -92,13 +99,19 @@ Output packages are emitted to `dist/`.
 
 ## Automated CI/CD Release Workflows
 
-GitHub Actions workflows automatically compile and publish platform installers and OTA bundles on tag push (`v*`):
+`.github/workflows/release.yml` builds all platforms on tag push (`v*`) and on manual dispatch. Manual runs produce `0.0.0-dev.<run>` artifacts without publishing.
 
-- **Windows**: `.github/workflows/windows-release.yml` (`windows-latest`)
-- **macOS**: `.github/workflows/macos-release.yml` (`macos-14` Apple Silicon runner)
-- **Linux**: `.github/workflows/linux-release.yml` (`ubuntu-22.04`)
+| Job | Runner | Function |
+| :--- | :--- | :--- |
+| `metadata` | `ubuntu-latest` | SemVer validation; pre-release detection |
+| `build-windows` | `windows-latest` | Tests, PyInstaller, Inno Setup, OTA archive |
+| `build-linux` | `ubuntu-22.04` | Tests, PyInstaller, `.deb`/`.rpm`/pacman, OTA archive |
+| `build-macos` | `macos-14` | Tests, SwiftUI frontend, `.pkg`, OTA archive |
+| `publish` | `ubuntu-latest` | Digest verification, draft release, upload, publish |
 
-Each workflow outputs:
+Pre-release tags (for example `v2.3.0-rc.1`) are published as pre-releases and never marked latest, so production clients are not offered them.
+
+Each build job outputs:
 1. Native platform installer (`.exe`, `.pkg`, `.deb`/`.rpm`).
 2. OTA update archive (`NiziPOSConnector-<platform>-ota-<version>.zip`).
 3. SHA-256 verification manifest (`manifest-<platform>.json`).

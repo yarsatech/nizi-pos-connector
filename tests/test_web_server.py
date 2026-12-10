@@ -317,6 +317,64 @@ class TestWebServerRoutes(unittest.TestCase):
         res = self.client.get("/api/status", headers=self.headers)
         self.assertEqual(res.status_code, 200)
 
+    def test_rate_limit_is_partitioned_by_origin(self):
+        """A hostile allowed origin locks out only itself, never the native POS caller."""
+        reset_rate_limits()
+        hostile = {"Origin": "https://nagarik.gibl.com.np"}
+        for i in range(11):
+            self.client.get("/api/status", headers={**hostile, "X-API-Key": f"bad_{i}"})
+        res = self.client.get("/api/status", headers={**hostile, **self.headers})
+        self.assertEqual(res.status_code, 429)
+
+        # Origin-less native integration is unaffected.
+        res = self.client.get("/api/status", headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+
+    @patch("web_server.device")
+    def test_idle_mode_rejects_malformed_values(self, mock_device):
+        cases = [
+            {"mode": "SINGLE", "image_name": "IMG9"},
+            {"mode": "CYCLE", "time1": "abc"},
+            {"mode": "CYCLE", "time1": True},
+            {"mode": "SLEEP", "inactivity_ms": 5},
+            {"mode": "SLEEP_WAKE", "wake_ms": 10**12},
+            {"mode": "BOGUS"},
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                res = self.client.post("/api/idle-mode", json=body, headers=self.headers)
+                self.assertEqual(res.status_code, 400)
+        mock_device.set_idle_single.assert_not_called()
+        mock_device.set_idle_cycle.assert_not_called()
+
+    @patch("web_server.device")
+    def test_idle_mode_accepts_valid_cycle(self, mock_device):
+        mock_device.set_idle_cycle.return_value = {"success": True, "response": "OK", "error": None}
+        res = self.client.post(
+            "/api/idle-mode",
+            json={"mode": "CYCLE", "img1": "img2", "time1": "5000", "img2": "IMG1", "time2": 7000},
+            headers=self.headers,
+        )
+        self.assertEqual(res.status_code, 200)
+        mock_device.set_idle_cycle.assert_called_once_with("IMG2", 5000, "IMG1", 7000)
+
+    @patch("web_server.device")
+    def test_ble_requires_json_boolean(self, mock_device):
+        res = self.client.post("/api/ble", json={"enabled": "false"}, headers=self.headers)
+        self.assertEqual(res.status_code, 400)
+        mock_device.set_ble.assert_not_called()
+
+    def test_image_errors_do_not_echo_exception_text(self):
+        import io
+        res = self.client.post(
+            "/api/upload-image",
+            data={"image": (io.BytesIO(b"not-a-jpeg"), "x.jpg")},
+            headers=self.headers,
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.get_json()["error"], "Invalid image format or processing failed.")
+
 
 if __name__ == "__main__":
     unittest.main()
