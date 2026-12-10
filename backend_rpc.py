@@ -15,7 +15,8 @@ import threading
 from typing import Any
 
 from config import APP_NAME, APP_VERSION, config
-from device_manager import compress_jpeg_for_device, validate_serial_frame
+from device_manager import validate_serial_frame
+from device_responses import collect_device_settings, prepare_device_jpeg
 from ota.firmware_api import build_update_url, extract_model_code, get_languages
 from ota.service import OtaService
 from web_server import get_device_manager, start_server_thread
@@ -46,20 +47,6 @@ def _emit(payload: dict[str, Any]) -> None:
         sys.stdout.flush()
 
 
-def _parse_get_idle(response: str) -> dict[str, str]:
-    result: dict[str, str] = {}
-    if not response:
-        return result
-    for part in response.split(","):
-        if ":" in part:
-            k, v = part.split(":", 1)
-            result[k.strip().lower()] = v.strip()
-        elif "=" in part:
-            k, v = part.split("=", 1)
-            result[k.strip().lower()] = v.strip()
-    return result
-
-
 def _snapshot_state(device) -> dict[str, Any]:
     update_info = getattr(device, "firmware_update_info", None)
     return {
@@ -78,12 +65,6 @@ def _snapshot_state(device) -> dict[str, Any]:
         "cors_allowed_origins": config.cors_allowed_origins,
         "log_file": str(config.config_dir / "app.log"),
     }
-
-
-def _compress_jpeg_for_device(image_path: str, width: int, height: int) -> bytes:
-    with open(image_path, "rb") as f:
-        raw = f.read()
-    return compress_jpeg_for_device(raw, width, height)
 
 
 def _dispatch(device, method: str, params: dict[str, Any]) -> Any:
@@ -111,35 +92,7 @@ def _dispatch(device, method: str, params: dict[str, Any]) -> Any:
         return device.send_command(clean)
 
     if method == "query_device_settings":
-        out: dict[str, Any] = {}
-        res_vol = device.get_volume()
-        if res_vol.get("success") and "**" in (res_vol.get("response") or ""):
-            try:
-                out["volume"] = int(res_vol["response"].split("**")[1])
-            except ValueError:
-                pass
-
-        res_bright = device.get_brightness()
-        if res_bright.get("success") and "**" in (res_bright.get("response") or ""):
-            try:
-                out["brightness"] = int(res_bright["response"].split("**")[1])
-            except ValueError:
-                pass
-
-        res_ble = device.is_ble_on()
-        if res_ble.get("success") and res_ble.get("response") is not None:
-            out["ble"] = res_ble["response"] == "TRUE"
-
-        res_idle = device.get_idle()
-        if res_idle.get("success") and res_idle.get("response"):
-            parsed = _parse_get_idle(res_idle["response"])
-            if parsed:
-                out["idle"] = parsed
-
-        res_pin = device.is_ble_pin_changed()
-        if res_pin.get("success") and res_pin.get("response") is not None:
-            out["ble_pin_changed"] = res_pin["response"] == "TRUE"
-        return out
+        return collect_device_settings(device)
 
     if method == "set_volume":
         return device.set_volume(int(params["value"]))
@@ -178,13 +131,13 @@ def _dispatch(device, method: str, params: dict[str, Any]) -> Any:
         raise ValueError(f"Unsupported idle mode: {mode}")
 
     if method == "upload_image":
-        jpeg = _compress_jpeg_for_device(
+        jpeg = prepare_device_jpeg(
             str(params["path"]), int(params.get("width", 240)), int(params.get("height", 320))
         )
         return device.upload_image(jpeg)
 
     if method == "upload_wallpaper":
-        jpeg = _compress_jpeg_for_device(
+        jpeg = prepare_device_jpeg(
             str(params["path"]), int(params.get("width", 240)), int(params.get("height", 320))
         )
         return device.upload_wallpaper(jpeg, slot2=bool(params.get("slot2", False)))

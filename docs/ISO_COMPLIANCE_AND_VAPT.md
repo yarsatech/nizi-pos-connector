@@ -129,6 +129,8 @@ To maintain ISO 29119 compliance, every requirement must be verified through aut
 | **REQ-VAL-01** | NIST SP 800-63B | Validate custom passkey length (16–128), ASCII delta, periodicity, and Shannon entropy. | `test_custom_api_key_validation_and_uuid` (`tests/test_config.py`) |
 | **REQ-VAL-02** | OWASP ASVS V5.1 | Reject malformed idle-mode, BLE and image parameters with HTTP 400 without echoing internals. | `test_idle_mode_rejects_malformed_values`, `test_ble_requires_json_boolean`, `test_image_errors_do_not_echo_exception_text` (`tests/test_web_server.py`) |
 | **REQ-UI-01** | ISO 25010 Usability | Masked credentials in UI; plaintext entry with validation error display. | `test_dialog_validation_failures` (`tests/test_ui_components.py`) |
+| **REQ-UI-02** | ISO 25010 Performance Efficiency (Time Behaviour) | Execute tray UI serial commands on a single worker thread; disable the triggering control until the result is delivered to the GUI thread. | `test_device_calls_run_off_gui_thread_and_lock_control_in_flight`, `test_device_task_exception_is_reported_as_failure` (`tests/test_all_pages_qa.py`) |
+| **REQ-UI-03** | ISO 25010 Maintainability (Modularity) | Parse device replies through the shared `device_responses.py` module in the tray UI, JSON-RPC bridge and HTTP API. | `tests/test_device_responses.py`, `test_query_device_settings_uses_shared_parser` (`tests/test_backend_rpc.py`) |
 
 ---
 

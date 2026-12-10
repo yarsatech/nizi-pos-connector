@@ -6,7 +6,10 @@ import logging
 import os
 import platform
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import Callable, Iterable
+
 from PyQt6.QtCore import (
     QEasingCurve,
     QEvent,
@@ -43,10 +46,10 @@ from PyQt6.QtWidgets import (
 from config import APP_NAME, APP_VERSION
 from device_manager import (
     SCREEN_PROFILES,
-    compress_jpeg_for_device,
     get_device_capabilities,
     resolve_screen_dimensions,
 )
+from device_responses import collect_device_settings, prepare_device_jpeg
 from ota.firmware_api import build_update_url, extract_model_code, get_languages
 from theme_support import get_flyout_stylesheet, get_theme_tokens, prefers_light_theme
 from ui_components import (
@@ -122,13 +125,17 @@ class TrayFlyout(QWidget):
     wallpaper_progress_updated = pyqtSignal(int)
     toggle_visibility = pyqtSignal()
     languages_loaded = pyqtSignal(list)
-    device_settings_loaded = pyqtSignal(dict)
+    # (on_done callback, controls to re-enable, result) delivered from the device worker.
+    device_task_finished = pyqtSignal(object, object, object)
 
     def __init__(self, device_manager, web_port=9121, on_quit=None):
         super().__init__()
         self.device = device_manager
         self.web_port = web_port
         self.on_quit_callback = on_quit
+        # Single worker thread: every serial round-trip leaves the Qt event loop and
+        # requests reach the device in submission order.
+        self._device_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nizi-ui-device")
 
         self.setWindowTitle(APP_NAME)
         self.setObjectName("mainWindow")
@@ -164,7 +171,7 @@ class TrayFlyout(QWidget):
         self.wallpaper_progress_updated.connect(self._on_wallpaper_upload_progress)
         self.toggle_visibility.connect(self._toggle_internal)
         self.languages_loaded.connect(self._on_languages_loaded)
-        self.device_settings_loaded.connect(self._on_device_settings_loaded)
+        self.device_task_finished.connect(self._on_device_task_finished)
 
         icon_path = _resolve_asset_path("icon.ico")
         if os.path.exists(icon_path):
@@ -1257,38 +1264,105 @@ class TrayFlyout(QWidget):
             self.status_field1.setText("Important")
             self.status_field2.setText("Keep device connected")
 
-    def _send_status(self):
+    # ── Device worker ────────────────────────────────────────────────────
+
+    def _run_device_task(
+        self,
+        work: Callable[[], object],
+        on_done: Callable[[object], None] | None = None,
+        controls: Iterable[QWidget | None] = (),
+    ) -> Future | None:
+        """Run *work* on the device worker thread and hand its result to *on_done* on the GUI thread.
+
+        Every widget in *controls* stays disabled until the result is delivered, so a
+        request cannot be resubmitted while it is in flight. An exception raised by
+        *work* is logged and delivered as ``{"success": False, "error": str(exc)}``.
+        """
+        if getattr(self, "_disposed", False):
+            return None
+        held = tuple(w for w in controls if w is not None)
+        for widget in held:
+            widget.setEnabled(False)
+
+        def _job():
+            try:
+                result = work()
+            except Exception as exc:
+                logger.exception("Device task failed")
+                result = {"success": False, "response": None, "error": str(exc)}
+            if getattr(self, "_disposed", False):
+                return
+            try:
+                self.device_task_finished.emit(on_done, held, result)
+            except RuntimeError:
+                pass  # flyout already deleted
+
+        try:
+            return self._device_executor.submit(_job)
+        except RuntimeError:  # executor shut down during teardown
+            for widget in held:
+                widget.setEnabled(True)
+            return None
+
+    @pyqtSlot(object, object, object)
+    def _on_device_task_finished(self, on_done, controls, result):
+        if getattr(self, "_disposed", False):
+            return
+        for widget in controls:
+            widget.setEnabled(True)
+        if on_done is not None:
+            on_done(result)
+
+    def _send_device_command(self, work: Callable[[], dict], feedback_label: QLabel, success_text: str, control=None):
+        """Run a device call off the GUI thread and report its outcome on *feedback_label*."""
+        self._run_device_task(
+            work,
+            lambda res: self._handle_command_result(res, feedback_label, success_text),
+            controls=(control,),
+        )
+
+    def _status_frame(self) -> str:
         cmd = self.status_type.currentText().split()[0]
-        res = self.device.send_command(f"{cmd}**{self.status_field1.text()}**{self.status_field2.text()}")
-        self._handle_command_result(res, self.status_feedback, "Status screen sent")
+        return f"{cmd}**{self.status_field1.text()}**{self.status_field2.text()}"
+
+    def _send_status(self):
+        frame = self._status_frame()
+        self._send_device_command(
+            lambda: self.device.send_command(frame), self.status_feedback, "Status screen sent", self.btn_send_status
+        )
 
     def _quick_send_wait(self):
         index = self.status_type.findText("WAIT", Qt.MatchFlag.MatchContains)
         if index >= 0:
             self.status_type.setCurrentIndex(index)
-        cmd = self.status_type.currentText().split()[0]
-        res = self.device.send_command(f"{cmd}**{self.status_field1.text()}**{self.status_field2.text()}")
-        self._handle_command_result(res, self.quick_feedback, "Wait screen sent")
+        frame = self._status_frame()
+        self._send_device_command(
+            lambda: self.device.send_command(frame), self.quick_feedback, "Wait screen sent", self.btn_quick_wait
+        )
 
     def _quick_send_pass(self):
         index = self.status_type.findText("PASS", Qt.MatchFlag.MatchContains)
         if index >= 0:
             self.status_type.setCurrentIndex(index)
-        cmd = self.status_type.currentText().split()[0]
-        res = self.device.send_command(f"{cmd}**{self.status_field1.text()}**{self.status_field2.text()}")
-        self._handle_command_result(res, self.quick_feedback, "Pass screen sent")
+        frame = self._status_frame()
+        self._send_device_command(
+            lambda: self.device.send_command(frame), self.quick_feedback, "Pass screen sent", self.btn_quick_pass
+        )
 
     def _quick_send_idle(self):
-        res = self.device.send_command("IDLE")
-        self._handle_command_result(res, self.quick_feedback, "Device set to IDLE")
+        self._send_device_command(
+            lambda: self.device.send_command("IDLE"), self.quick_feedback, "Device set to IDLE", self.btn_idle
+        )
 
     def _quick_send_wake(self):
-        res = self.device.send_command("WAKE")
-        self._handle_command_result(res, self.quick_feedback, "Device woken up")
+        self._send_device_command(
+            lambda: self.device.send_command("WAKE"), self.quick_feedback, "Device woken up", self.btn_wake
+        )
 
     def _quick_send_restart(self):
-        res = self.device.send_command("RESET")
-        self._handle_command_result(res, self.quick_feedback, "Device restarting…")
+        self._send_device_command(
+            lambda: self.device.send_command("RESET"), self.quick_feedback, "Device restarting…", self.btn_restart
+        )
 
     def _quick_send_format(self):
         prompt = ModernPromptDialog(
@@ -1304,26 +1378,29 @@ class TrayFlyout(QWidget):
         prompt.deleteLater()
         if not accepted:
             return
-        res = self.device.send_command("FORMAT")
-        self._handle_command_result(res, self.quick_feedback, "Format command sent")
+        self._send_device_command(
+            lambda: self.device.send_command("FORMAT"), self.quick_feedback, "Format command sent", self.btn_format
+        )
 
     def _send_qr(self):
-        res = self.device.send_command(
+        frame = (
             f"QR**{self.qr_amount.text()}**{self.qr_scan_text.text()}"
             f"**{self.qr_payload.toPlainText().strip()}"
         )
-        sender = self.sender()
-        if sender == self.btn_quick_qr:
-            self._handle_command_result(res, self.quick_feedback, "QR screen sent")
+        if self.sender() == self.btn_quick_qr:
+            feedback, control = self.quick_feedback, self.btn_quick_qr
         else:
-            self._handle_command_result(res, self.qr_feedback, "QR screen sent")
+            feedback, control = self.qr_feedback, self.btn_send_qr
+        self._send_device_command(lambda: self.device.send_command(frame), feedback, "QR screen sent", control)
 
     def _send_text(self):
-        res = self.device.send_command(
+        frame = (
             f"TEXT**{self.text_title.text()}**{self.text_subtitle.text()}"
             f"**{self.text_msg.toPlainText().strip()}"
         )
-        self._handle_command_result(res, self.text_feedback, "Text screen sent")
+        self._send_device_command(
+            lambda: self.device.send_command(frame), self.text_feedback, "Text screen sent", self.btn_send_text
+        )
 
     def _open_centered_image_dialog(self, title: str) -> str:
         """Open the OS file picker and center its dialog window on Windows over this panel."""
@@ -1391,13 +1468,6 @@ class TrayFlyout(QWidget):
         fallback_index = combo.currentIndex() if hasattr(combo, "currentIndex") else 0
         return resolve_screen_dimensions(size_text, fallback_index=fallback_index)
 
-    @staticmethod
-    def _prepare_device_jpeg(image_path: str, width: int, height: int) -> bytes:
-        """Load image and compress to a baseline JPEG matching the target device screen size."""
-        with open(image_path, "rb") as f:
-            raw = f.read()
-        return compress_jpeg_for_device(raw, width, height)
-
     def _upload_preview_image(self):
         if not self.preview_file_path:
             return
@@ -1408,7 +1478,7 @@ class TrayFlyout(QWidget):
 
         def _work():
             try:
-                jpeg_data = self._prepare_device_jpeg(self.preview_file_path, width, height)
+                jpeg_data = prepare_device_jpeg(self.preview_file_path, width, height)
                 res = self.device.upload_image(jpeg_data)
                 if res.get("success"):
                     self.upload_status_updated.emit("Preview loaded on device", str(self.theme_tokens["success_text"]), True)
@@ -1452,7 +1522,7 @@ class TrayFlyout(QWidget):
 
         def _work():
             try:
-                jpeg_data = self._prepare_device_jpeg(self.wallpaper_file_path, width, height)
+                jpeg_data = prepare_device_jpeg(self.wallpaper_file_path, width, height)
 
                 def _on_progress(sent: int, total: int):
                     if total > 0:
@@ -1501,7 +1571,7 @@ class TrayFlyout(QWidget):
     def _send_idle_mode(self):
         index = self.idle_mode_dropdown.currentIndex()
         img1 = self.idle_img1.currentText()
-        res = None
+        work = None
 
         if index == 0:
             try:
@@ -1512,9 +1582,9 @@ class TrayFlyout(QWidget):
             if sleep_sec < 30:
                 sleep_sec = 30
                 self.idle_sleep_sec.setText(str(sleep_sec))
-            res = self.device.set_idle_sleep_wake(img1, sleep_sec * 1000, wake_sec * 1000)
+            work = lambda: self.device.set_idle_sleep_wake(img1, sleep_sec * 1000, wake_sec * 1000)  # noqa: E731
         elif index == 1:
-            res = self.device.set_idle_single(img1)
+            work = lambda: self.device.set_idle_single(img1)  # noqa: E731
         elif index == 2:
             img2 = self.idle_img2.currentText()
             try:
@@ -1522,7 +1592,7 @@ class TrayFlyout(QWidget):
                 time2_sec = int(self.idle_time2_sec.text())
             except ValueError:
                 time1_sec, time2_sec = 60, 60
-            res = self.device.set_idle_cycle(img1, time1_sec * 1000, img2, time2_sec * 1000)
+            work = lambda: self.device.set_idle_cycle(img1, time1_sec * 1000, img2, time2_sec * 1000)  # noqa: E731
         elif index == 3:
             try:
                 sleep_sec = int(self.idle_sleep_sec.text())
@@ -1531,10 +1601,10 @@ class TrayFlyout(QWidget):
             if sleep_sec < 30:
                 sleep_sec = 30
                 self.idle_sleep_sec.setText(str(sleep_sec))
-            res = self.device.set_idle_sleep(img1, sleep_sec * 1000)
+            work = lambda: self.device.set_idle_sleep(img1, sleep_sec * 1000)  # noqa: E731
 
-        if res:
-            self._handle_command_result(res, self.idle_mode_feedback, "Idle mode set")
+        if work is not None:
+            self._send_device_command(work, self.idle_mode_feedback, "Idle mode set", self.btn_set_idle)
 
     def _send_timeout(self):
         try:
@@ -1542,100 +1612,60 @@ class TrayFlyout(QWidget):
             pf_sec = int(self.timeout_pf.text())
         except ValueError:
             qr_sec, pf_sec = 300, 20
-        res = self.device.set_timeout(qr_sec * 1000, pf_sec * 1000)
-        self._handle_command_result(res, self.timeout_feedback, "Timeouts updated")
+        self._send_device_command(
+            lambda: self.device.set_timeout(qr_sec * 1000, pf_sec * 1000),
+            self.timeout_feedback,
+            "Timeouts updated",
+            self.btn_set_timeout,
+        )
 
     def _send_buzzer_on(self):
-        res = self.device.activate_buzzer(1)
-        self._handle_command_result(res, self.buzzer_feedback, "Buzzer enabled")
+        self._send_device_command(
+            lambda: self.device.activate_buzzer(1), self.buzzer_feedback, "Buzzer enabled", self.btn_buzzer_on
+        )
 
     def _send_buzzer_off(self):
-        res = self.device.activate_buzzer(0)
-        self._handle_command_result(res, self.buzzer_feedback, "Buzzer disabled")
+        self._send_device_command(
+            lambda: self.device.activate_buzzer(0), self.buzzer_feedback, "Buzzer disabled", self.btn_buzzer_off
+        )
 
     def _send_volume(self):
         val = self.volume_slider.value()
-        res = self.device.set_volume(val)
-        self._handle_command_result(res, self.volume_feedback, f"Volume set to {val}%")
+        self._send_device_command(
+            lambda: self.device.set_volume(val), self.volume_feedback, f"Volume set to {val}%", self.volume_slider
+        )
 
     def _send_brightness(self):
         val = self.brightness_slider.value()
-        res = self.device.set_brightness(val)
-        self._handle_command_result(res, self.brightness_feedback, f"Brightness set to {val}%")
+        self._send_device_command(
+            lambda: self.device.set_brightness(val),
+            self.brightness_feedback,
+            f"Brightness set to {val}%",
+            self.brightness_slider,
+        )
 
     def _on_ble_segmented_changed(self, index: int):
         self._send_ble(index == 1)
 
     def _send_ble(self, enabled: bool):
-        res = self.device.set_ble(enabled)
         label = "ON" if enabled else "OFF"
-        self._handle_command_result(res, self.ble_feedback, f"Bluetooth {label}")
-        if res.get("success"):
-            self._ble_is_on = enabled
-            self._update_ble_buttons_style(enabled)
 
-    def _parse_get_idle(self, response: str) -> dict:
-        result = {}
-        if not response:
-            return result
-        try:
-            for part in response.split(","):
-                if ":" in part:
-                    k, v = part.split(":", 1)
-                    result[k.strip().lower()] = v.strip()
-                elif "=" in part:
-                    k, v = part.split("=", 1)
-                    result[k.strip().lower()] = v.strip()
-        except Exception as e:
-            logger.error(f"Error parsing GET_IDLE response {response!r}: {e}")
-        return result
+        def _done(res):
+            self._handle_command_result(res, self.ble_feedback, f"Bluetooth {label}")
+            if res.get("success"):
+                self._ble_is_on = enabled
+                self._update_ble_buttons_style(enabled)
+
+        self._run_device_task(lambda: self.device.set_ble(enabled), _done, controls=(self.ble_segmented,))
 
     def _query_device_settings(self):
+        """Read volume, brightness, BLE and idle state on the worker and apply them to the controls."""
         if getattr(self, "_disposed", False) or not self.device.connected:
             return
-        settings = {}
+        self._run_device_task(lambda: collect_device_settings(self.device), self._on_device_settings_loaded)
 
-        res_vol = self.device.get_volume()
-        if res_vol.get("success") and res_vol.get("response"):
-            resp = res_vol["response"]
-            if "**" in resp:
-                try:
-                    settings["volume"] = int(resp.split("**")[1])
-                except ValueError:
-                    pass
-
-        res_bright = self.device.get_brightness()
-        if res_bright.get("success") and res_bright.get("response"):
-            resp = res_bright["response"]
-            if "**" in resp:
-                try:
-                    settings["brightness"] = int(resp.split("**")[1])
-                except ValueError:
-                    pass
-
-        res_ble = self.device.is_ble_on()
-        if res_ble.get("success") and res_ble.get("response"):
-            settings["ble"] = res_ble["response"] == "TRUE"
-
-        res_idle = self.device.get_idle()
-        if res_idle.get("success") and res_idle.get("response"):
-            parsed_idle = self._parse_get_idle(res_idle["response"])
-            if parsed_idle:
-                settings["idle"] = parsed_idle
-
-        res_pin_changed = self.device.is_ble_pin_changed()
-        if res_pin_changed.get("success") and res_pin_changed.get("response"):
-            settings["ble_pin_changed"] = res_pin_changed["response"] == "TRUE"
-
-        if not getattr(self, "_disposed", False):
-            try:
-                self.device_settings_loaded.emit(settings)
-            except RuntimeError:
-                pass
-
-    @pyqtSlot(dict)
     def _on_device_settings_loaded(self, settings):
-        if getattr(self, "_disposed", False):
+        if getattr(self, "_disposed", False) or not isinstance(settings, dict):
             return
         if "volume" in settings:
             vol = settings["volume"]
@@ -1759,7 +1789,7 @@ class TrayFlyout(QWidget):
         url = build_update_url(model=model, port=self.device.port, language=lang)
         self.device.suspend_auto_connect(120)
         if self.device.connected:
-            threading.Thread(target=self.device.disconnect, daemon=True).start()
+            self._run_device_task(self.device.disconnect)
         self.showMinimized()
         QDesktopServices.openUrl(QUrl(url))
 
@@ -1774,14 +1804,16 @@ class TrayFlyout(QWidget):
             )
         self.device.suspend_auto_connect(120)
         if self.device.connected:
-            threading.Thread(target=self.device.disconnect, daemon=True).start()
+            self._run_device_task(self.device.disconnect)
         self.showMinimized()
         QDesktopServices.openUrl(QUrl(url))
 
     def _rescan_ports(self):
+        self._run_device_task(self.device.get_available_ports, self._on_ports_scanned, controls=(self.btn_rescan,))
+
+    def _on_ports_scanned(self, ports):
         self.port_dropdown.clear()
-        ports = self.device.get_available_ports()
-        ch340_ports = [p for p in ports if p["is_ch340"]]
+        ch340_ports = [p for p in ports if p["is_ch340"]] if isinstance(ports, list) else []
         if not ch340_ports:
             self.port_dropdown.addItem("No NiziPOS devices found")
             return
@@ -1918,7 +1950,7 @@ class TrayFlyout(QWidget):
         c = self.theme_tokens
         if connected:
             self._apply_device_screen_profile()
-            threading.Thread(target=self._query_device_settings, daemon=True).start()
+            self._query_device_settings()
 
             self.status_dot.setStyleSheet(
                 f"background-color: {c['success']}; border-radius: 5px;"
@@ -2023,7 +2055,7 @@ class TrayFlyout(QWidget):
 
     def _manual_connect(self):
         if self.device.connected:
-            self.device.disconnect()
+            self._run_device_task(self.device.disconnect, controls=(self.btn_action,))
         else:
             selected_port = self.port_dropdown.currentData()
             self.btn_action.setEnabled(False)
@@ -2031,12 +2063,11 @@ class TrayFlyout(QWidget):
             self.btn_action.setIcon(_get_icon("hourglass_top", "#ffffff", size=15))
             self.btn_action.setIconSize(QSize(15, 15))
 
-            def _do():
-                res = self.device.connect(port=selected_port)
+            def _done(res):
                 if not res.get("success", False):
-                    self.status_updated.emit(self.device.connected, self.device.port or "")
+                    self._on_status_updated(self.device.connected, self.device.port or "")
 
-            threading.Thread(target=_do, daemon=True).start()
+            self._run_device_task(lambda: self.device.connect(port=selected_port), _done)
 
     def _quit_app(self):
         self.hide()
@@ -2106,8 +2137,10 @@ class TrayFlyout(QWidget):
         dlg.exec()
         old_pin, new_pin = dlg.old_pin, dlg.new_pin
         dlg.deleteLater()
-        if old_pin and new_pin:
-            res = self.device.change_ble_pin(old_pin, new_pin)
+        if not (old_pin and new_pin):
+            return
+
+        def _done(res):
             if res.get("success"):
                 self._show_feedback(
                     self.ble_feedback,
@@ -2122,6 +2155,10 @@ class TrayFlyout(QWidget):
                     str(self.theme_tokens["warning_text"]),
                 )
 
+        self._run_device_task(
+            lambda: self.device.change_ble_pin(old_pin, new_pin), _done, controls=(self.btn_ble_change_pin,)
+        )
+
     def _confirm_reset_pin(self):
         dlg = ModernPromptDialog(
             parent=self,
@@ -2134,8 +2171,10 @@ class TrayFlyout(QWidget):
         dlg.exec()
         accepted = dlg.is_accepted
         dlg.deleteLater()
-        if accepted:
-            res = self.device.reset_ble_pin()
+        if not accepted:
+            return
+
+        def _done(res):
             if res.get("success"):
                 self._show_feedback(
                     self.ble_feedback,
@@ -2150,6 +2189,8 @@ class TrayFlyout(QWidget):
                     str(self.theme_tokens["warning_text"]),
                 )
 
+        self._run_device_task(self.device.reset_ble_pin, _done, controls=(self.btn_ble_reset_pin,))
+
     # ── Window management ────────────────────────────────────────────────
 
     def closeEvent(self, event):
@@ -2161,6 +2202,8 @@ class TrayFlyout(QWidget):
         self._disposed = True
         if self._page_anim is not None:
             self._page_anim.stop()
+        # Drop queued device requests; an in-flight one finishes on the worker and is discarded.
+        self._device_executor.shutdown(wait=False, cancel_futures=True)
         if hasattr(self, "device") and self.device is not None:
             try:
                 self.device.set_status_callback(None)

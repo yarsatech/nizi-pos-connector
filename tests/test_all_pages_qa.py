@@ -22,6 +22,12 @@ if app is None:
     app = QApplication(sys.argv)
 
 
+def drain_device_worker(flyout, timeout: float = 5.0) -> None:
+    """Wait for every queued device task, then deliver their results to the GUI thread."""
+    flyout._device_executor.submit(lambda: None).result(timeout=timeout)
+    app.processEvents()
+
+
 class TestAllPagesQA(unittest.TestCase):
     """Rigorous QA verification across all 7 stacked pages of the Desktop Application."""
 
@@ -72,19 +78,26 @@ class TestAllPagesQA(unittest.TestCase):
 
         # Test each quick action invocation
         self.flyout._quick_send_idle()
+        drain_device_worker(self.flyout)
         self.dev.send_command.assert_called_with("IDLE")
 
         self.flyout._quick_send_wake()
+        drain_device_worker(self.flyout)
         self.dev.send_command.assert_called_with("WAKE")
 
         self.flyout._quick_send_restart()
+        drain_device_worker(self.flyout)
         self.dev.send_command.assert_called_with("RESET")
 
         self.flyout._quick_send_wait()
-        self.assertTrue(self.dev.send_command.called)
+        drain_device_worker(self.flyout)
+        self.assertTrue(self.dev.send_command.call_args[0][0].startswith("WAIT**"))
 
         self.flyout._quick_send_pass()
-        self.assertTrue(self.dev.send_command.called)
+        drain_device_worker(self.flyout)
+        self.assertTrue(self.dev.send_command.call_args[0][0].startswith("PASS**"))
+        self.assertTrue(self.flyout.btn_quick_pass.isEnabled())
+        self.assertEqual(self.flyout.quick_feedback.text(), "Pass screen sent")
 
     def test_page_1_device_config(self):
         """Page 1: Device Config controls (Sliders, Timeouts, BLE, Buzzer, Logs)."""
@@ -98,27 +111,32 @@ class TestAllPagesQA(unittest.TestCase):
         self.flyout.volume_slider.setValue(65)
         self.assertEqual(self.flyout.volume_val_label.text(), "65%")
         self.flyout._send_volume()
+        drain_device_worker(self.flyout)
         self.dev.set_volume.assert_called_with(65)
 
         # Brightness slider
         self.flyout.brightness_slider.setValue(90)
         self.assertEqual(self.flyout.brightness_val_label.text(), "90%")
         self.flyout._send_brightness()
+        drain_device_worker(self.flyout)
         self.dev.set_brightness.assert_called_with(90)
 
         # Timeouts
         self.flyout.timeout_qr.setText("180")
         self.flyout.timeout_pf.setText("15")
         self.flyout._send_timeout()
+        drain_device_worker(self.flyout)
         self.dev.set_timeout.assert_called_with(180000, 15000)
 
         # Single BLE segmented toggle keeps Bluetooth card & PIN controls visible in both states
         self.dev.set_ble = MagicMock(return_value={"success": True})
         self.flyout.ble_segmented.setCurrentIndex(1, animate=False)
+        drain_device_worker(self.flyout)
         self.dev.set_ble.assert_called_with(True)
         self.assertFalse(self.flyout.btn_ble_change_pin.isHidden())
         self.assertFalse(self.flyout.btn_ble_reset_pin.isHidden())
         self.flyout.ble_segmented.setCurrentIndex(0, animate=False)
+        drain_device_worker(self.flyout)
         self.dev.set_ble.assert_called_with(False)
         self.assertFalse(self.flyout.btn_ble_change_pin.isHidden())
         self.assertFalse(self.flyout.btn_ble_reset_pin.isHidden())
@@ -186,6 +204,7 @@ class TestAllPagesQA(unittest.TestCase):
         self.flyout.qr_payload.setPlainText("upi://pay?pa=merchant@bank&am=500")
 
         self.flyout._send_qr()
+        drain_device_worker(self.flyout)
         self.dev.send_command.assert_called_with(
             "QR**Rs. 500.00**SCAN & PAY**upi://pay?pa=merchant@bank&am=500"
         )
@@ -201,6 +220,7 @@ class TestAllPagesQA(unittest.TestCase):
         self.flyout.text_msg.setPlainText("Service operational until 6 PM.")
 
         self.flyout._send_text()
+        drain_device_worker(self.flyout)
         self.dev.send_command.assert_called_with(
             "TEXT**Special Notice**Banking Channel**Service operational until 6 PM."
         )
@@ -335,6 +355,71 @@ class TestAllPagesQA(unittest.TestCase):
             self.flyout._open_language_update_page()
             unknown_url = mock_open.call_args[0][0].toString()
             self.assertNotIn("model=B31", unknown_url)
+
+    def test_device_calls_run_off_gui_thread_and_lock_control_in_flight(self):
+        """Serial calls execute on the worker; the triggering control is disabled until the result lands."""
+        import threading
+
+        self.dev._connected = True
+        release = threading.Event()
+        started = threading.Event()
+        seen = {}
+
+        def _slow_send(command):
+            seen["thread"] = threading.current_thread()
+            started.set()
+            release.wait(timeout=5.0)
+            return {"success": False, "error": "Device busy"}
+
+        self.dev.send_command = _slow_send
+        self.flyout._quick_send_idle()
+        self.assertTrue(started.wait(timeout=5.0))
+        self.assertIsNot(seen["thread"], threading.main_thread())
+        self.assertFalse(self.flyout.btn_idle.isEnabled())
+
+        release.set()
+        drain_device_worker(self.flyout)
+        self.assertTrue(self.flyout.btn_idle.isEnabled())
+        self.assertEqual(self.flyout.quick_feedback.text(), "Device busy")
+
+    def test_device_task_exception_is_reported_as_failure(self):
+        """A device call that raises re-enables its control and surfaces the error text."""
+        self.dev._connected = True
+        self.dev.set_timeout = MagicMock(side_effect=OSError("port vanished"))
+        self.flyout._send_timeout()
+        drain_device_worker(self.flyout)
+        self.assertTrue(self.flyout.btn_set_timeout.isEnabled())
+        self.assertEqual(self.flyout.timeout_feedback.text(), "port vanished")
+
+    def test_settings_query_applies_shared_parser_results(self):
+        """Connected-state settings refresh parses device replies on the worker and updates controls."""
+        replies = {
+            "GET_VOLUME": "VOLUME**42",
+            "GET_BRIGHTNESS": "BRIGHTNESS**77",
+            "IS_BLE_ON": "TRUE",
+            "GET_IDLE": "mode:CYCLE,img1:IMG2,time1:5000,img2:IMG1,time2:9000",
+            "IS_BLE_PIN_CHANGED": "TRUE",
+        }
+        self.dev._connected = True
+        self.dev.send_command = MagicMock(side_effect=lambda cmd: {"success": True, "response": replies[cmd]})
+        self.flyout._query_device_settings()
+        drain_device_worker(self.flyout)
+
+        self.assertEqual(self.flyout.volume_slider.value(), 42)
+        self.assertEqual(self.flyout.brightness_slider.value(), 77)
+        self.assertTrue(self.flyout._ble_is_on)
+        self.assertTrue(self.flyout._ble_pin_changed)
+        self.assertEqual(self.flyout.idle_mode_dropdown.currentIndex(), 2)
+        self.assertEqual(self.flyout.idle_time1_sec.text(), "5")
+        self.assertEqual(self.flyout.idle_time2_sec.text(), "9")
+
+    def test_dispose_stops_accepting_device_tasks(self):
+        """After dispose no further device work is scheduled."""
+        self.dev._connected = True
+        self.dev.send_command = MagicMock(return_value={"success": True})
+        self.flyout.dispose()
+        self.assertIsNone(self.flyout._run_device_task(lambda: self.dev.send_command("IDLE")))
+        self.dev.send_command.assert_not_called()
 
 
 if __name__ == "__main__":
