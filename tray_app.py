@@ -14,7 +14,6 @@ from config import APP_NAME
 
 logger = logging.getLogger(__name__)
 
-WEB_PORT = 9121
 ICON_SIZE = 64
 
 

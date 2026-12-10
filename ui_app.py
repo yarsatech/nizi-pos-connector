@@ -5,7 +5,6 @@ Nizi POS Connector — SwiftUI / Apple HIG-inspired floating PyQt6 control panel
 import logging
 import os
 import platform
-import sys
 import threading
 from pathlib import Path
 from PyQt6.QtCore import (
@@ -54,6 +53,7 @@ from ui_components import (
     CenteredPushButton,
     CompactItemDelegate,
     InsetGroupedCard,
+    ModernPromptDialog,
     SwiftSegmentedControl,
     SwiftTabBar,
     _resolve_asset_path,
@@ -63,6 +63,14 @@ from ui_components import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _ms_to_seconds(value, default_s: int) -> int:
+    """Convert a device-reported millisecond string to seconds; malformed values use *default_s*."""
+    try:
+        return int(str(value).strip()) // 1000
+    except (TypeError, ValueError):
+        return default_s
 
 
 def _get_icon(name: str, color_hex: str | None = None, size: int = 16) -> QIcon:
@@ -303,7 +311,7 @@ class TrayFlyout(QWidget):
 
         conn_top.addLayout(status_text_col, 1)
 
-        self.btn_action = CenteredPushButton("Connect Now")
+        self.btn_action = CenteredPushButton("Connect")
         self.btn_action.setIcon(_get_icon("link", "#ffffff", size=16))
         self.btn_action.setIconSize(QSize(16, 16))
         self.btn_action.setObjectName("connectBtn")
@@ -386,7 +394,7 @@ class TrayFlyout(QWidget):
         port_layout.addLayout(port_header)
 
         self.port_dropdown = SafeComboBox()
-        self.port_dropdown.setPlaceholderText("Select a port...")
+        self.port_dropdown.setPlaceholderText("Select a port…")
         port_layout.addWidget(self.port_dropdown)
 
         card_layout.addWidget(self.port_selection_container)
@@ -443,7 +451,7 @@ class TrayFlyout(QWidget):
         footer_layout = QHBoxLayout()
         footer_layout.setContentsMargins(0, 0, 0, 0)
 
-        self.btn_settings = CenteredPushButton("Settings")
+        self.btn_settings = CenteredPushButton("Settings…")
         self.btn_settings.setIcon(_get_icon("settings", str(c["text_muted"]), size=14))
         self.btn_settings.setIconSize(QSize(14, 14))
         self.btn_settings.setObjectName("ghostBtn")
@@ -481,7 +489,6 @@ class TrayFlyout(QWidget):
         return lbl
 
     def _build_page_status(self):
-        c = self.theme_tokens
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -492,7 +499,7 @@ class TrayFlyout(QWidget):
         cl.setContentsMargins(14, 12, 14, 14)
         cl.setSpacing(8)
 
-        cl.addWidget(self._make_field_label("Screen Preset"))
+        cl.addWidget(self._make_field_label("Screen Type"))
         self.status_type = SafeComboBox()
         self.status_type.addItems([
             "INFO — Information",
@@ -515,7 +522,7 @@ class TrayFlyout(QWidget):
         self._on_status_type_change(self.status_type.currentText())
 
         cl.addSpacing(4)
-        self.btn_send_status = CenteredPushButton("Send")
+        self.btn_send_status = CenteredPushButton("Send Status")
         self.btn_send_status.setIcon(_get_icon("send", "#ffffff"))
         self.btn_send_status.setObjectName("primaryBtn")
         self.btn_send_status.setFixedHeight(34)
@@ -552,12 +559,12 @@ class TrayFlyout(QWidget):
 
         cl.addWidget(self._make_field_label("QR Payload"))
         self.qr_payload = QTextEdit()
-        self.qr_payload.setPlaceholderText("Paste QR payload data here...")
+        self.qr_payload.setPlaceholderText("Paste QR payload data here…")
         self.qr_payload.setMaximumHeight(54)
         cl.addWidget(self.qr_payload)
 
         cl.addSpacing(4)
-        self.btn_send_qr = CenteredPushButton("Send")
+        self.btn_send_qr = CenteredPushButton("Send QR")
         self.btn_send_qr.setIcon(_get_icon("send", "#ffffff"))
         self.btn_send_qr.setObjectName("primaryBtn")
         self.btn_send_qr.setFixedHeight(34)
@@ -599,7 +606,7 @@ class TrayFlyout(QWidget):
         cl.addWidget(self.text_msg)
 
         cl.addSpacing(4)
-        self.btn_send_text = CenteredPushButton("Send")
+        self.btn_send_text = CenteredPushButton("Send Text")
         self.btn_send_text.setIcon(_get_icon("send", "#ffffff"))
         self.btn_send_text.setObjectName("primaryBtn")
         self.btn_send_text.setFixedHeight(34)
@@ -1026,7 +1033,7 @@ class TrayFlyout(QWidget):
 
         ll.addWidget(self._make_field_label("Language Firmware Update"))
         self.language_dropdown = SafeComboBox()
-        self.language_dropdown.addItem("Loading languages...")
+        self.language_dropdown.addItem("Loading languages…")
         self.language_dropdown.setEnabled(False)
         ll.addWidget(self.language_dropdown)
 
@@ -1176,14 +1183,14 @@ class TrayFlyout(QWidget):
 
         row3 = QHBoxLayout()
         row3.setSpacing(8)
-        self.btn_restart = CenteredPushButton("RESTART")
+        self.btn_restart = CenteredPushButton("Restart")
         self.btn_restart.setIcon(_get_icon("restart_alt", str(c["text_secondary"])))
         self.btn_restart.setObjectName("secondaryBtn")
         self.btn_restart.setFixedHeight(34)
         self.btn_restart.clicked.connect(self._quick_send_restart)
         row3.addWidget(self.btn_restart)
 
-        self.btn_format = CenteredPushButton("FORMAT")
+        self.btn_format = CenteredPushButton("Format")
         self.btn_format.setIcon(_get_icon("delete_forever", str(c["danger_text"])))
         self.btn_format.setObjectName("dangerBtn")
         self.btn_format.setFixedHeight(34)
@@ -1239,7 +1246,7 @@ class TrayFlyout(QWidget):
             self.status_field2.setText("Payment successful")
         elif "WAIT" in choice:
             self.status_field1.setText("Rs. 560.50")
-            self.status_field2.setText("Please wait...")
+            self.status_field2.setText("Please wait...")  # device payload: ASCII only
         elif "FAIL" in choice:
             self.status_field1.setText("Rs. 560.50")
             self.status_field2.setText("Payment Failed")
@@ -1281,11 +1288,24 @@ class TrayFlyout(QWidget):
 
     def _quick_send_restart(self):
         res = self.device.send_command("RESET")
-        self._handle_command_result(res, self.quick_feedback, "Device restarting...")
+        self._handle_command_result(res, self.quick_feedback, "Device restarting…")
 
     def _quick_send_format(self):
+        prompt = ModernPromptDialog(
+            parent=self,
+            title="Format Device Flash",
+            headline_text="Format Device Flash",
+            info_text="Erase stored images and reset flash storage?",
+            yes_text="Format Device",
+            no_text="Cancel",
+        )
+        prompt.exec()
+        accepted = prompt.is_accepted
+        prompt.deleteLater()
+        if not accepted:
+            return
         res = self.device.send_command("FORMAT")
-        self._handle_command_result(res, self.quick_feedback, "Device format command sent")
+        self._handle_command_result(res, self.quick_feedback, "Format command sent")
 
     def _send_qr(self):
         res = self.device.send_command(
@@ -1653,8 +1673,8 @@ class TrayFlyout(QWidget):
 
                 if idx == 0:
                     img = idle_cfg.get("image_name") or "IMG1"
-                    sleep_sec = int(idle_cfg.get("sleep_ms", "30000")) // 1000
-                    wake_sec = int(idle_cfg.get("wake_ms", "120000")) // 1000
+                    sleep_sec = _ms_to_seconds(idle_cfg.get("sleep_ms"), 30)
+                    wake_sec = _ms_to_seconds(idle_cfg.get("wake_ms"), 120)
                     self.idle_img1.setCurrentText(img)
                     self.idle_sleep_sec.setText(str(sleep_sec))
                     self.idle_wake_sec.setText(str(wake_sec))
@@ -1663,11 +1683,11 @@ class TrayFlyout(QWidget):
                 elif idx == 2:
                     self.idle_img1.setCurrentText(idle_cfg.get("img1") or "IMG1")
                     self.idle_img2.setCurrentText(idle_cfg.get("img2") or "IMG2")
-                    self.idle_time1_sec.setText(str(int(idle_cfg.get("time1", "60000")) // 1000))
-                    self.idle_time2_sec.setText(str(int(idle_cfg.get("time2", "60000")) // 1000))
+                    self.idle_time1_sec.setText(str(_ms_to_seconds(idle_cfg.get("time1"), 60)))
+                    self.idle_time2_sec.setText(str(_ms_to_seconds(idle_cfg.get("time2"), 60)))
                 elif idx == 3:
                     self.idle_img1.setCurrentText(idle_cfg.get("image_name") or "IMG1")
-                    self.idle_sleep_sec.setText(str(int(idle_cfg.get("inactivity_ms", "30000")) // 1000))
+                    self.idle_sleep_sec.setText(str(_ms_to_seconds(idle_cfg.get("inactivity_ms"), 30)))
 
     def _update_ble_buttons_style(self, ble_on: bool):
         c = self.theme_tokens
@@ -1691,7 +1711,14 @@ class TrayFlyout(QWidget):
         label.setText(text)
         label.setStyleSheet(f"color: {color}; font-weight: 500;")
         label.setVisible(True)
-        QTimer.singleShot(3000, lambda: label.setVisible(False))
+        # One restartable timer per label so an older message never hides a newer one.
+        timer = getattr(label, "_feedback_timer", None)
+        if timer is None:
+            timer = QTimer(label)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda: label.setVisible(False))
+            label._feedback_timer = timer
+        timer.start(3000)
 
     def _fetch_languages(self):
         langs = get_languages()
@@ -1952,7 +1979,7 @@ class TrayFlyout(QWidget):
             self.update_banner.setVisible(False)
             self.update_available_label.setVisible(False)
             self.btn_update_firmware.setVisible(False)
-            self.btn_action.setText("Connect Now")
+            self.btn_action.setText("Connect")
             self.btn_action.setIcon(_get_icon("link", "#ffffff", size=16))
             self.btn_action.setIconSize(QSize(16, 16))
             self.btn_action.setObjectName("connectBtn")
@@ -2020,6 +2047,7 @@ class TrayFlyout(QWidget):
         from ui_components import SettingsDialog
         dlg = SettingsDialog(self)
         dlg.exec()
+        dlg.deleteLater()
 
     def _open_log_file(self):
         from config import config
@@ -2058,7 +2086,6 @@ class TrayFlyout(QWidget):
         if getattr(self, "_ble_pin_changed", True):
             return
 
-        from ui_components import ModernPromptDialog
         dlg = ModernPromptDialog(
             parent=self,
             title="BLE Security Warning",
@@ -2068,21 +2095,23 @@ class TrayFlyout(QWidget):
             no_text="Dismiss",
         )
         dlg.exec()
-        if dlg.is_accepted:
+        accepted = dlg.is_accepted
+        dlg.deleteLater()
+        if accepted:
             self._show_change_pin_dialog()
 
     def _show_change_pin_dialog(self):
         from ui_components import BleChangePinDialog
         dlg = BleChangePinDialog(parent=self)
         dlg.exec()
-        if dlg.old_pin and dlg.new_pin:
-            res = self.device.change_ble_pin(dlg.old_pin, dlg.new_pin)
-            resp = (res.get("response") or "").upper()
-            is_err = any(err_word in resp for err_word in ("ERROR", "FAIL", "WRONG", "INVALID"))
-            if res.get("success") and not is_err:
+        old_pin, new_pin = dlg.old_pin, dlg.new_pin
+        dlg.deleteLater()
+        if old_pin and new_pin:
+            res = self.device.change_ble_pin(old_pin, new_pin)
+            if res.get("success"):
                 self._show_feedback(
                     self.ble_feedback,
-                    "BLE PIN changed. Device is rebooting...",
+                    "BLE PIN changed. Device is rebooting…",
                     str(self.theme_tokens["success_text"]),
                 )
             else:
@@ -2094,7 +2123,6 @@ class TrayFlyout(QWidget):
                 )
 
     def _confirm_reset_pin(self):
-        from ui_components import ModernPromptDialog
         dlg = ModernPromptDialog(
             parent=self,
             title="Reset BLE PIN",
@@ -2104,14 +2132,14 @@ class TrayFlyout(QWidget):
             no_text="Cancel",
         )
         dlg.exec()
-        if dlg.is_accepted:
+        accepted = dlg.is_accepted
+        dlg.deleteLater()
+        if accepted:
             res = self.device.reset_ble_pin()
-            resp = (res.get("response") or "").upper()
-            is_err = any(err_word in resp for err_word in ("ERROR", "FAIL", "WRONG", "INVALID"))
-            if res.get("success") and not is_err:
+            if res.get("success"):
                 self._show_feedback(
                     self.ble_feedback,
-                    "BLE PIN reset. Device is rebooting...",
+                    "BLE PIN reset. Device is rebooting…",
                     str(self.theme_tokens["success_text"]),
                 )
             else:
@@ -2143,7 +2171,7 @@ class TrayFlyout(QWidget):
 
     @pyqtSlot()
     def _toggle_internal(self):
-        if self._is_visible:
+        if self._is_visible and self.isVisible() and not self.isMinimized():
             self.hide()
         else:
             self.show_window()

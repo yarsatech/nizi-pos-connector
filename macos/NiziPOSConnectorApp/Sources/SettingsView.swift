@@ -466,7 +466,7 @@ struct SettingsView: View {
         } message: {
             Text("Replace active key and reconnect apps.")
         }
-        .alert("Revert to Auto-Generated Key", isPresented: $showRevertAlert) {
+        .alert("Revert to Auto Key", isPresented: $showRevertAlert) {
             Button("Cancel", role: .cancel) {}
             Button("Revert Key", role: .destructive) {
                 Task {
@@ -641,9 +641,9 @@ struct OtaUpdateSheet: View {
                 HStack(spacing: 10) {
                     BrandLogoBadge(size: 32)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Software Update Available")
+                        Text("Update Available")
                             .font(.system(size: 15, weight: .bold))
-                        Text("Installed v\(ota.currentVersion) · Available v\(ota.latestVersion)")
+                        Text("Install v\(ota.latestVersion) (current: v\(ota.currentVersion)).")
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }

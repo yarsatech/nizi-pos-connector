@@ -7,13 +7,12 @@ import os
 import threading
 import time
 from collections import deque
-import io
 from PIL import Image
 Image.MAX_IMAGE_PIXELS = 2000 * 2000
 from typing import Optional
 
 from flask import Flask, jsonify, request, send_from_directory, Response
-from flask_socketio import SocketIO
+from flask_socketio import SocketIO, emit
 
 from theme_support import get_web_theme_css, prefers_light_theme
 
@@ -39,14 +38,18 @@ app.config["SECRET_KEY"] = config.api_key or secrets.token_hex(32)
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # 5MB limit
 
 socketio = SocketIO(
-    app, 
-    cors_allowed_origins="*", 
-    async_mode="threading"
+    app,
+    # Transport-level Origin enforcement mirrors the REST CORS policy.
+    cors_allowed_origins=lambda origin, environ=None: is_origin_allowed(origin),
+    async_mode="threading",
 )
 
 device = DeviceManager()
 
 # ── Security & CORS Engine ───────────────────────────────────────────────
+
+IDLE_IMAGE_SLOTS = ("IMG1", "IMG2")
+IDLE_MAX_MS = 24 * 60 * 60 * 1000
 
 PUBLIC_PATHS = frozenset({"/", "/favicon.ico", "/api/theme.css"})
 PUBLIC_PREFIXES = ("/assets/", "/static/")
@@ -89,6 +92,16 @@ _BLOCKED_CLIENTS: dict[str, float] = {}
 MAX_FAILED_AUTH_ATTEMPTS = 10
 AUTH_WINDOW_SECONDS = 60.0
 AUTH_BLOCK_DURATION_SECONDS = 60.0
+
+
+def _rate_limit_key(client_ip: Optional[str], origin: Optional[str]) -> str:
+    """Partition throttling by caller origin.
+
+    Every local caller shares 127.0.0.1, so an IP-only bucket would let one browser
+    extension or page lock out the POS integration. Browsers cannot forge ``Origin``,
+    so each web origin (and the origin-less native bucket) is throttled independently.
+    """
+    return f"{client_ip or '127.0.0.1'}|{(origin or '-').rstrip('/').lower()}"
 
 
 def _is_client_rate_limited(client_ip: str) -> bool:
@@ -172,9 +185,10 @@ def enforce_security_and_cors():
         return None
 
     client_ip = request.remote_addr or "127.0.0.1"
+    rate_key = _rate_limit_key(client_ip, origin)
 
     # Brute-force throttling / rate-limiting
-    if _is_client_rate_limited(client_ip):
+    if _is_client_rate_limited(rate_key):
         logger.warning("Throttled request to %s from rate-limited client %s", request.path, client_ip)
         resp = jsonify({
             "success": False,
@@ -193,12 +207,12 @@ def enforce_security_and_cors():
     provided_key = request.headers.get("X-API-Key")
     if not constant_time_compare(provided_key, expected_key):
         if provided_key:
-            _record_failed_auth(client_ip)
+            _record_failed_auth(rate_key)
         origin_hint = f" (Origin: {origin})" if origin else ""
         logger.warning("Unauthorized request to %s from %s%s", request.path, client_ip, origin_hint)
         return jsonify({"success": False, "error": "Unauthorized"}), 401
 
-    _clear_failed_auth(client_ip)
+    _clear_failed_auth(rate_key)
     return None
 
 
@@ -236,7 +250,13 @@ def _on_device_status(connected: bool, port: Optional[str]):
     """Push connection status to all connected browser clients."""
     socketio.emit(
         "device_status",
-        {"connected": connected, "port": port, "device_id": device.device_id, "firmware_id": device.firmware_id},
+        {
+            "connected": connected,
+            "port": port,
+            "device_id": device.device_id,
+            "firmware_id": device.firmware_id,
+            "update_available": (device.firmware_update_info or {}).get("update_available", False),
+        },
     )
 
 
@@ -273,12 +293,25 @@ def client_config():
 
 # ── REST API ─────────────────────────────────────────────────────────────
 
+_THEME_CACHE_TTL_S = 5.0
+_theme_cache: dict = {"at": None, "is_light": True}
+_theme_cache_lock = threading.Lock()
+
+
+def _cached_prefers_light_theme() -> bool:
+    """OS theme probe (may spawn a subprocess) cached briefly: the route is unauthenticated."""
+    now = time.monotonic()
+    with _theme_cache_lock:
+        if _theme_cache["at"] is None or now - _theme_cache["at"] > _THEME_CACHE_TTL_S:
+            _theme_cache["is_light"] = prefers_light_theme()
+            _theme_cache["at"] = now
+        return _theme_cache["is_light"]
+
+
 @app.route("/api/theme.css")
 def api_theme_css():
-    """Dynamically serve CSS variables based on the centralized UI theme."""
-    # We could also accept an overrides parameter or client pref, but for now rely on OS theme.
-    is_light = prefers_light_theme()
-    css_content = get_web_theme_css(is_light)
+    """Serve CSS variables for the current OS appearance."""
+    css_content = get_web_theme_css(_cached_prefers_light_theme())
     return Response(css_content, mimetype="text/css")
 
 
@@ -374,7 +407,7 @@ def _extract_and_compress_upload(label: str = "Image") -> tuple[Optional[bytes],
         return None, (jsonify({"success": False, "error": msg}), 400)
     except Exception as e:
         logger.error(f"{label} processing error: {e}")
-        return None, (jsonify({"success": False, "error": f"Invalid image format or processing failed: {e}"}), 400)
+        return None, (jsonify({"success": False, "error": "Invalid image format or processing failed."}), 400)
 
 
 @app.route("/api/upload-image", methods=["POST"])
@@ -498,28 +531,44 @@ def api_idle_mode():
     Modes: SINGLE, CYCLE, SLEEP, SLEEP_WAKE
     """
     data = request.get_json(silent=True) or {}
-    mode = (data.get("mode") or "").upper().strip()
+    mode = str(data.get("mode") or "").upper().strip()
 
-    if mode == "SINGLE":
-        image_name = data.get("image_name", "IMG1")
-        result = device.set_idle_single(image_name)
-    elif mode == "CYCLE":
-        img1 = data.get("img1", "IMG1")
-        time1 = int(data.get("time1", 60000))
-        img2 = data.get("img2", "IMG2")
-        time2 = int(data.get("time2", 60000))
-        result = device.set_idle_cycle(img1, time1, img2, time2)
-    elif mode == "SLEEP":
-        image_name = data.get("image_name", "IMG1")
-        inactivity_ms = max(30000, int(data.get("inactivity_ms", 30000)))
-        result = device.set_idle_sleep(image_name, inactivity_ms)
-    elif mode == "SLEEP_WAKE":
-        image_name = data.get("image_name", "IMG1")
-        wake_ms = int(data.get("wake_ms", 120000))
-        sleep_ms = max(30000, int(data.get("sleep_ms", 30000)))
-        result = device.set_idle_sleep_wake(image_name, sleep_ms, wake_ms)
-    else:
-        return jsonify({"success": False, "error": f"Unknown idle mode: {mode!r}. Use SINGLE, CYCLE, SLEEP, or SLEEP_WAKE."}), 400
+    def image(key: str, default: str) -> str:
+        value = str(data.get(key, default)).strip().upper()
+        if value not in IDLE_IMAGE_SLOTS:
+            raise ValueError(f"'{key}' must be one of {', '.join(IDLE_IMAGE_SLOTS)}")
+        return value
+
+    def millis(key: str, default: int, minimum: int = 0) -> int:
+        raw = data.get(key, default)
+        if isinstance(raw, bool):
+            raise ValueError(f"'{key}' must be an integer number of milliseconds")
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"'{key}' must be an integer number of milliseconds") from None
+        if not minimum <= value <= IDLE_MAX_MS:
+            raise ValueError(f"'{key}' must be between {minimum} and {IDLE_MAX_MS}")
+        return value
+
+    try:
+        if mode == "SINGLE":
+            result = device.set_idle_single(image("image_name", "IMG1"))
+        elif mode == "CYCLE":
+            result = device.set_idle_cycle(
+                image("img1", "IMG1"), millis("time1", 60000, 1000),
+                image("img2", "IMG2"), millis("time2", 60000, 1000),
+            )
+        elif mode == "SLEEP":
+            result = device.set_idle_sleep(image("image_name", "IMG1"), millis("inactivity_ms", 30000, 30000))
+        elif mode == "SLEEP_WAKE":
+            result = device.set_idle_sleep_wake(
+                image("image_name", "IMG1"), millis("sleep_ms", 30000, 30000), millis("wake_ms", 120000, 1000)
+            )
+        else:
+            return jsonify({"success": False, "error": f"Unknown idle mode: {mode!r}. Use SINGLE, CYCLE, SLEEP, or SLEEP_WAKE."}), 400
+    except ValueError as err:
+        return jsonify({"success": False, "error": str(err)}), 400
 
     return jsonify(result)
 
@@ -620,7 +669,8 @@ def api_prepare_for_flash():
         duration = int(data.get("duration", 120))
     except (ValueError, TypeError):
         duration = 120
-    
+    duration = max(10, min(duration, 600))
+
     device.suspend_auto_connect(duration)
     device.disconnect()
     return jsonify({"success": True, "suspended_for": duration})
@@ -631,9 +681,9 @@ def api_ble():
     """Enable or disable Bluetooth (BLE_ON / BLE_OFF)."""
     data = request.get_json(silent=True) or {}
     enabled = data.get("enabled")
-    if enabled is None:
-        return jsonify({"success": False, "error": "Missing 'enabled' field (true/false)."}), 400
-    result = device.set_ble(bool(enabled))
+    if not isinstance(enabled, bool):
+        return jsonify({"success": False, "error": "'enabled' must be a JSON boolean (true/false)."}), 400
+    result = device.set_ble(enabled)
     return jsonify(result)
 
 
@@ -649,19 +699,21 @@ def ws_connect(auth=None):
         return False
 
     client_ip = request.remote_addr or "127.0.0.1"
-    if _is_client_rate_limited(client_ip):
+    rate_key = _rate_limit_key(client_ip, origin)
+    if _is_client_rate_limited(rate_key):
         logger.warning("Rejected SocketIO connection due to rate limiting from %s", client_ip)
         return False
 
-    token = (auth or {}).get("token")
-    if not token or not constant_time_compare(token, config.api_key):
-        _record_failed_auth(client_ip)
+    token = auth.get("token") if isinstance(auth, dict) else None
+    if not constant_time_compare(token, config.api_key):
+        _record_failed_auth(rate_key)
         logger.warning("Unauthorized SocketIO connection attempt from %s", client_ip)
         return False
 
-    _clear_failed_auth(client_ip)
+    _clear_failed_auth(rate_key)
 
-    socketio.emit(
+    # Initial state goes to the connecting client only.
+    emit(
         "device_status",
         {
             "connected": device.connected,
@@ -679,10 +731,10 @@ def ws_send_command(data):
     try:
         clean_cmd = validate_serial_frame(command, allow_admin=False)
     except ValueError as err:
-        socketio.emit("command_result", {"command": command, "success": False, "error": str(err)})
+        emit("command_result", {"command": command, "success": False, "error": str(err)})
         return
     result = device.send_command(clean_cmd)
-    socketio.emit("command_result", {"command": clean_cmd, **result})
+    emit("command_result", {"command": clean_cmd, **result})
 
 
 # ── Server lifecycle ────────────────────────────────────────────────────

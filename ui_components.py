@@ -723,7 +723,7 @@ class ModernPromptDialog(QDialog):
 class ModernProgressDialog(QProgressDialog):
     """Apple HIG progress dialog for OTA downloads."""
 
-    def __init__(self, parent=None, title="Progress", label_text="Loading...", min_width=360, min_height=145):
+    def __init__(self, parent=None, title="Progress", label_text="Loading…", min_width=360, min_height=145):
         super().__init__(label_text, "Cancel", 0, 0, parent)
         is_light = prefers_light_theme()
 
@@ -1141,7 +1141,7 @@ class SettingsDialog(QDialog):
         legacy_btn_row = QHBoxLayout()
         legacy_btn_row.setSpacing(8)
 
-        self.btn_set_custom_key = CenteredPushButton("Set Custom Key...")
+        self.btn_set_custom_key = CenteredPushButton("Set Custom Key…")
         self.btn_set_custom_key.setObjectName("subtleActionBtn")
         self.btn_set_custom_key.setIcon(tint_icon("icons/key.svg", colors["text_secondary"], size=14))
         self.btn_set_custom_key.setIconSize(QSize(14, 14))
@@ -1388,7 +1388,7 @@ class SettingsDialog(QDialog):
         self.config.set_custom_api_key(dlg.custom_key)
         self._update_key_badge()
         self.btn_set_custom_key.setText("Key Saved!")
-        QTimer.singleShot(2000, lambda: self.btn_set_custom_key.setText("Set Custom Key..."))
+        QTimer.singleShot(2000, lambda: self.btn_set_custom_key.setText("Set Custom Key…"))
 
     def _on_cors_mode_changed(self, is_allowlist_checked: bool):
         self.origins_list.setEnabled(is_allowlist_checked)
@@ -1400,7 +1400,7 @@ class SettingsDialog(QDialog):
         clipboard = QGuiApplication.clipboard()
         if clipboard:
             clipboard.setText(self.config.api_key or "")
-            self.btn_copy_key.setText("Copied!")
+            self.btn_copy_key.setText("Copied")
             QTimer.singleShot(2000, lambda: self.btn_copy_key.setText("Copy Key"))
 
     def _persist_cors_from_ui(self):

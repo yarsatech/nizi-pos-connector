@@ -226,7 +226,7 @@ class TestSettingsDialog(unittest.TestCase):
         with patch.object(clipboard, "setText") as mock_set:
             dlg._copy_key()
             mock_set.assert_called_once_with(config.api_key)
-            self.assertEqual(dlg.btn_copy_key.text(), "Copied!")
+            self.assertEqual(dlg.btn_copy_key.text(), "Copied")
 
         # Test regenerate key rejected (no key changed)
         with patch("ui_components.ModernPromptDialog.exec"), \

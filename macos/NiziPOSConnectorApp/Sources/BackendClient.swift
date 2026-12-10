@@ -63,7 +63,7 @@ enum ControlTab: Int, CaseIterable, Identifiable {
 
 @MainActor
 final class BackendClient: ObservableObject {
-    @Published var appVersion: String = "2.2.0"
+    @Published var appVersion: String = ""
     @Published var serverUrl: String = "http://127.0.0.1:9121"
     @Published var connected: Bool = false
     @Published var port: String? = nil
@@ -154,15 +154,18 @@ final class BackendClient: ObservableObject {
         }
 
         if proc.executableURL == nil {
-            // Development fallback: locate repo root via current dir or bundle path
+            // Development fallback: NIZI_POS_CONNECTOR_REPO_ROOT, the current directory, or the
+            // repository root relative to macos/NiziPOSConnectorApp.
             let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            let candidates = [
-                cwd,
-                cwd.deletingLastPathComponent().deletingLastPathComponent(),
-                URL(fileURLWithPath: "/Users/aurelius/Projects/nizi-pos-connector"),
-            ]
+            var candidates = [cwd, cwd.deletingLastPathComponent().deletingLastPathComponent()]
+            if let override = ProcessInfo.processInfo.environment["NIZI_POS_CONNECTOR_REPO_ROOT"] {
+                candidates.insert(URL(fileURLWithPath: override), at: 0)
+            }
             if let root = candidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("main.py").path) }) {
-                let venvPy = root.appendingPathComponent(".venv/bin/python")
+                let venvPy = ["venv/bin/python", ".venv/bin/python"]
+                    .map { root.appendingPathComponent($0) }
+                    .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) })
+                    ?? root.appendingPathComponent("venv/bin/python")
                 proc.executableURL = FileManager.default.isExecutableFile(atPath: venvPy.path)
                     ? venvPy
                     : URL(fileURLWithPath: "/usr/bin/env")

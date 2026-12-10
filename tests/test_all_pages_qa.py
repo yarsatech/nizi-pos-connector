@@ -242,7 +242,7 @@ class TestAllPagesQA(unittest.TestCase):
         # Disconnected state
         self.flyout._on_status_updated(False, "")
         self.assertTrue(self.flyout.commands_container.isHidden())
-        self.assertEqual(self.flyout.btn_action.text(), "Connect Now")
+        self.assertEqual(self.flyout.btn_action.text(), "Connect")
         self.assertFalse(self.flyout.btn_action.icon().isNull())
 
         # Connected state

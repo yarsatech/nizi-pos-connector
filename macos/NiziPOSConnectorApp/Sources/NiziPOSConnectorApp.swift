@@ -107,7 +107,7 @@ struct ConnectorPanelView: View {
                     Text("Nizi POS Connector")
                         .font(.system(size: 13.5, weight: .bold))
                         .tracking(-0.2)
-                    Text("127.0.0.1:9121")
+                    Text(backend.serverUrl.replacingOccurrences(of: "http://", with: ""))
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }

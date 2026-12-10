@@ -30,6 +30,7 @@ def _macos_prefers_dark_theme() -> bool:
             capture_output=True,
             text=True,
             check=False,
+            timeout=2,
         )
         return res.returncode == 0 and "dark" in (res.stdout or "").strip().lower()
     except Exception:
@@ -43,6 +44,7 @@ def _linux_prefers_dark_theme() -> bool:
             capture_output=True,
             text=True,
             check=False,
+            timeout=2,
         )
         if res.returncode == 0 and "dark" in (res.stdout or "").lower():
             return True
