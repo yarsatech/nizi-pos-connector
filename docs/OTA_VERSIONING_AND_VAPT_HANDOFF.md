@@ -154,6 +154,7 @@ The workflow token defaults to `contents: read`; only `publish` holds `contents:
 
 | Item | Rationale | Disposition |
 | :--- | :--- | :--- |
+| Platform code signing | Paid certificates (Windows Authenticode, Apple Developer ID and notarization) are not used. Windows SmartScreen and UAC report an unknown publisher; macOS Gatekeeper warns on first launch of the ad-hoc signed bundle. | Accepted by decision. OTA integrity relies on HTTPS and the SHA-256 digest (section 4.4). |
 | Signed release manifests | SHA-256 over HTTPS authenticates content against the release but not the publisher identity independently of GitHub. | Deferred by decision; candidate scheme is an Ed25519 key with the public key embedded at build time. |
 | Socket.IO client loaded from a CDN | The dashboard script has no Subresource Integrity attribute. | Vendor the client into `static/` or add an SRI hash. |
 | Compilation of the SwiftUI frontend | `build_mac.sh` compiles `macos/NiziPOSConnectorApp` only in the `build-macos` release job; `ci.yml` does not build it. | Add a `swift build` step to the macOS leg of `ci.yml`. |
