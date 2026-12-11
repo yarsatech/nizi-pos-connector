@@ -1746,7 +1746,9 @@ class TrayFlyout(QWidget):
         if timer is None:
             timer = QTimer(label)
             timer.setSingleShot(True)
-            timer.timeout.connect(lambda: label.setVisible(False))
+            # A C++ slot, not a Python lambda: the connection dies with the label, so a timer
+            # outliving its flyout cannot call into a freed closure.
+            timer.timeout.connect(label.hide)
             label._feedback_timer = timer
         timer.start(3000)
 
