@@ -68,6 +68,10 @@ struct SettingsView: View {
         persistCorsPolicy(closeOnSuccess: false, notice: "Added and saved \(origin)")
     }
 
+    private func isDefaultOrigin(_ origin: String) -> Bool {
+        backend.corsDefaultOrigins.contains { $0.caseInsensitiveCompare(origin) == .orderedSame }
+    }
+
     private func requestRemoveOrigin(_ origin: String) {
         pendingRemoveOrigin = origin
     }
@@ -106,6 +110,7 @@ struct SettingsView: View {
                 await MainActor.run {
                     backend.corsMode = res["cors_mode"] as? String ?? modeToSave
                     backend.corsAllowedOrigins = res["cors_allowed_origins"] as? [String] ?? originsToSave
+                    if let defaults = res["cors_default_origins"] as? [String] { backend.corsDefaultOrigins = defaults }
                     isSaving = false
                     if let notice {
                         withAnimation(BrandTheme.spring) { originSavedNotice = notice }
@@ -350,15 +355,22 @@ struct SettingsView: View {
                                                             .truncationMode(.middle)
                                                             .frame(maxWidth: .infinity, alignment: .leading)
 
-                                                        Button {
-                                                            requestRemoveOrigin(origin)
-                                                        } label: {
-                                                            Image(systemName: "minus.circle.fill")
-                                                                .font(.system(size: 13))
+                                                        if isDefaultOrigin(origin) {
+                                                            Text("Default")
+                                                                .font(.system(size: 10.5, weight: .medium))
                                                                 .foregroundStyle(.secondary)
+                                                                .help("Built-in site, updated with the app")
+                                                        } else {
+                                                            Button {
+                                                                requestRemoveOrigin(origin)
+                                                            } label: {
+                                                                Image(systemName: "minus.circle.fill")
+                                                                    .font(.system(size: 13))
+                                                                    .foregroundStyle(.secondary)
+                                                            }
+                                                            .buttonStyle(.borderless)
+                                                            .help("Remove \(origin)")
                                                         }
-                                                        .buttonStyle(.borderless)
-                                                        .help("Remove \(origin)")
                                                     }
                                                     .padding(.horizontal, 10)
                                                     .padding(.vertical, 7)

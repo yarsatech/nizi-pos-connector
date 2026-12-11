@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QProgressDialog,
     QPushButton,
     QSizePolicy,
@@ -1223,8 +1224,14 @@ class SettingsDialog(QDialog):
         self.origins_list.setItemDelegate(CompactItemDelegate(28, self.origins_list))
         self.origins_list.setMinimumHeight(68)
         self.origins_list.setMaximumHeight(92)
+        defaults = {o.lower() for o in self.config.default_cors_origins}
         for origin in self.config.cors_allowed_origins:
-            self.origins_list.addItem(origin)
+            item = QListWidgetItem(origin)
+            if origin.lower() in defaults:
+                # Bundled default: always allowed and updated with the app, so not removable.
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                item.setToolTip("Built-in site, updated with the app")
+            self.origins_list.addItem(item)
         cors_layout.addWidget(self.origins_list)
 
         remove_row = QHBoxLayout()

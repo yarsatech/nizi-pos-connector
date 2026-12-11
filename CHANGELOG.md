@@ -29,6 +29,7 @@ Notable changes to Nizi POS Connector (desktop app) and its browser extension. F
 - The local API refuses non-loopback `Host` headers on the Socket.IO transport as well, not only on REST routes.
 - The dashboard no longer attempts a WebSocket upgrade that the server cannot serve (HTTP 500 on every connection); it stays on long-polling.
 - The dashboard rejects a wrong API key without saving it or closing the key dialog; notifications are styled again.
+- The built-in payment websites in the CORS allowlist always apply and update with each release. Sites added in Settings are kept in addition to them instead of replacing the list.
 
 ### Removed
 - Raw command input on the dashboard.

@@ -1,6 +1,7 @@
 """
 Tests for config.py
 """
+import json
 import os
 import sys
 import unittest
@@ -151,15 +152,42 @@ class TestConfig(unittest.TestCase):
                 self.assertEqual(cfg.cors_mode, "allowlist")
                 self.assertIn("https://nagarik.gibl.com.np", cfg.cors_allowed_origins)
 
-                # Update CORS mode and origins
+                defaults = cfg.default_cors_origins
+                self.assertEqual(cfg.cors_allowed_origins, defaults)
+
+                # Saved origins add to the defaults; only the additions are stored per user.
                 cfg.set_cors_settings("allow_all", ["https://custom-pos.com/"])
                 self.assertEqual(cfg.cors_mode, "allow_all")
-                self.assertEqual(cfg.cors_allowed_origins, ["https://custom-pos.com"])
+                self.assertEqual(cfg.cors_allowed_origins, defaults + ["https://custom-pos.com"])
+                stored = json.loads((Path(td) / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(stored["cors_allowed_origins"], ["https://custom-pos.com"])
 
                 # Verify persistence in config.json
                 cfg_reloaded = Config()
                 self.assertEqual(cfg_reloaded.cors_mode, "allow_all")
-                self.assertEqual(cfg_reloaded.cors_allowed_origins, ["https://custom-pos.com"])
+                self.assertEqual(cfg_reloaded.cors_allowed_origins, defaults + ["https://custom-pos.com"])
+
+    def test_cors_defaults_cannot_be_frozen_by_a_saved_list(self):
+        """A list saved by an older version (a full copy of that release's defaults) must not
+        hide origins a later release adds, and saving without additions stores no list."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            with patch("config.user_config_dir", return_value=td):
+                cfg_file = Path(td) / "config.json"
+                cfg_file.write_text(json.dumps({"cors_allowed_origins": ["https://nagarik.gibl.com.np"]}), encoding="utf-8")
+                cfg = Config()
+                for origin in cfg.default_cors_origins:
+                    self.assertIn(origin, cfg.cors_allowed_origins)
+                self.assertEqual(cfg.custom_cors_origins, [])
+
+                # A release that adds a site: it applies without touching the user file.
+                with patch.dict("config._DIST", {"cors_allowed_origins": cfg.default_cors_origins + ["https://new-gateway.example"]}):
+                    self.assertIn("https://new-gateway.example", cfg.cors_allowed_origins)
+
+                # Saving the defaults back (case and slashes differ) stores nothing.
+                cfg.set_cors_settings("allowlist", [o.upper() + "/" for o in cfg.default_cors_origins])
+                self.assertNotIn("cors_allowed_origins", json.loads(cfg_file.read_text(encoding="utf-8")))
+                self.assertEqual(cfg.cors_allowed_origins, cfg.default_cors_origins)
 
     def test_custom_api_key_persistence(self):
         import tempfile
