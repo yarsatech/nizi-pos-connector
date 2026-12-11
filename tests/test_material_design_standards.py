@@ -39,6 +39,7 @@ class TestMaterialDesignStandards(unittest.TestCase):
             "notifications_off.svg",
             "folder_open.svg",
             "bedtime.svg",
+            "dark_mode.svg",
             "light_mode.svg",
             "delete_forever.svg",
             "qr_code_2.svg",
@@ -48,6 +49,11 @@ class TestMaterialDesignStandards(unittest.TestCase):
             "content_copy.svg",
             "power.svg",
             "power_off.svg",
+            "link.svg",
+            "link_off.svg",
+            "bolt.svg",
+            "power_settings_new.svg",
+            "logout.svg",
             "send.svg",
             "info.svg",
             "cancel.svg",
@@ -87,13 +93,11 @@ class TestMaterialDesignStandards(unittest.TestCase):
         test_buttons = [
             (flyout.btn_idle, "IDLE"),
             (flyout.btn_wake, "WAKE"),
-            (flyout.btn_restart, "RESTART"),
-            (flyout.btn_format, "FORMAT"),
+            (flyout.btn_restart, "Restart"),
+            (flyout.btn_format, "Format"),
             (flyout.btn_quick_qr, "Send QR"),
             (flyout.btn_quick_wait, "WAIT"),
             (flyout.btn_quick_pass, "PASS"),
-            (flyout.btn_ble_on, "BLE ON"),
-            (flyout.btn_ble_off, "BLE OFF"),
             (flyout.btn_ble_change_pin, "Change PIN"),
             (flyout.btn_ble_reset_pin, "Reset PIN"),
             (flyout.btn_update_language, "Download Language Firmware"),
@@ -101,14 +105,14 @@ class TestMaterialDesignStandards(unittest.TestCase):
             (flyout.btn_buzzer_off, "Disable"),
             (flyout.btn_open_log, "Open Log File"),
             (flyout.btn_refresh_log, "Refresh Logs"),
-            (flyout.btn_settings, "Settings"),
-            (flyout.btn_update_firmware, "Open Update Page"),
-            (flyout.btn_action, "Connect Now"),
+            (flyout.btn_settings, "Settings…"),
+            (flyout.btn_update_firmware, "Update Device Firmware"),
+            (flyout.btn_action, "Connect"),
             (flyout.btn_rescan, "Rescan"),
             (flyout.btn_quit, "Quit"),
-            (flyout.btn_send_status, "Send"),
-            (flyout.btn_send_qr, "Send"),
-            (flyout.btn_send_text, "Send"),
+            (flyout.btn_send_status, "Send Status"),
+            (flyout.btn_send_qr, "Send QR"),
+            (flyout.btn_send_text, "Send Text"),
             (flyout.btn_select_wallpaper, "Browse Wallpaper…"),
             (flyout.btn_upload_wallpaper, "Save Wallpaper to Device"),
             (flyout.btn_select_preview, "Browse Preview Image…"),
@@ -123,7 +127,8 @@ class TestMaterialDesignStandards(unittest.TestCase):
             for emoji in ["🔌", "🚀", "📱", "📺", "⚙", "🔑", "⚡", "💤", "☀️", "🔄", "🗑", "⏳", "✅", "📡", "🔔", "🔕", "📂", "📲"]:
                 self.assertNotIn(emoji, btn.text(), f"Emoji '{emoji}' found in button label '{btn.text()}'")
 
-        flyout.close()
+        flyout.dispose()
+        app.processEvents()
 
 
 if __name__ == "__main__":
