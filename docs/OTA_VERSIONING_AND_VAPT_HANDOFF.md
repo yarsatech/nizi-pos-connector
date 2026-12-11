@@ -115,9 +115,13 @@ Manifest signing (for example Ed25519) is not implemented. The current trust anc
 | :--- | :--- |
 | `metadata` | Validates the version as SemVer. Tag pushes publish; `workflow_dispatch` builds `0.0.0-dev.<run>` artifacts without publishing. A version containing `-` is marked as a pre-release. |
 | `build-windows`, `build-linux`, `build-macos` | Run the full unit suite, build installers, create the OTA archive and `manifest-<platform>.json`, and upload artifacts. Each exports `NIZI_BUILD_VERSION` and `NIZI_POS_CONNECTOR_GITHUB_REPO` (the workflow's own repository). |
-| `publish` | Verifies every manifest digest against its archive, creates a draft release, uploads archives and installers before manifests, then publishes. Pre-releases are published with `--latest=false`, so `/releases/latest` never offers a pre-release to production clients. |
+| `publish` | Verifies every manifest digest against its archive, writes `SHA256SUMS.txt` over every asset, creates a draft release, uploads archives, installers and checksums before manifests, then publishes. Pre-releases are published with `--latest=false`, so `/releases/latest` never offers a pre-release to production clients. |
 
 The workflow token defaults to `contents: read`; only `publish` holds `contents: write`.
+
+Published assets per release: `NiziPOSConnector-Installer-<version>.exe` (Windows), `.deb`, `.rpm` and `.pkg.tar.zst` (Linux), `NiziPOSConnector-Installer-<version>-macOS.pkg` (macOS), `NiziPOSConnector-<platform>-ota-<version>.zip` and `manifest-<platform>.json` for each platform, and `SHA256SUMS.txt`.
+
+`ci.yml` checks out the private extension submodule when the `EXTENSION_REPO_TOKEN` secret (read-only access to the extension repository) is configured; the NIZI-009 tests and the extension's own syntax check and unit tests then run on every push. The extension repository has its own CI (tests, package verification, Mozilla addons-linter) and release workflow (Chrome and Firefox packages with checksums).
 
 ## 6. API Key Continuity
 
@@ -168,7 +172,7 @@ The workflow token defaults to `contents: read`; only `publish` holds `contents:
 | Socket.IO client loaded from a CDN | The dashboard script has no Subresource Integrity attribute. | Vendor the client into `static/` or add an SRI hash. |
 | Interrupted OTA swap | Termination of the updater between backup and install (power loss, forced kill) leaves a partial installation; the backup remains in the system temporary directory but no journal triggers automatic recovery. | Reinstall from the release installer. Candidate control: a swap journal read by the next updater run. |
 | Dashboard key storage | The dashboard keeps the API key in `localStorage` for its own loopback origin. `sessionStorage` offers no protection against script running in that origin and would require re-entry on every visit. | Accepted. |
-| Extension tests in CI | Workflows check out the repository without submodules, so the NIZI-009 tests are skipped in CI. | The extension repository is private: enable `submodules: true` on `actions/checkout` with a read-only token for it once the pinned commit is published. |
+| Extension tests in desktop CI | The extension repository is private; without the `EXTENSION_REPO_TOKEN` secret the NIZI-009 tests are skipped in desktop CI (the extension repository's own CI still runs its suite). | Add `EXTENSION_REPO_TOKEN` (fine-grained token, read-only contents on the extension repository) to the desktop repository secrets. |
 
 ## 9. Verification Procedure
 

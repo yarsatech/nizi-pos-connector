@@ -35,6 +35,27 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          # The submodule step below authenticates with its own token.
+          persist-credentials: false
+
+      # The extension repository is private. With EXTENSION_REPO_TOKEN (read-only access to
+      # yarsatech/nizi-pos-connector-extension) the submodule is checked out and the NIZI-009
+      # tests plus the extension's own suite run; without it they are skipped with a notice.
+      - name: Check out extension submodule
+        id: ext
+        shell: bash
+        env:
+          EXTENSION_REPO_TOKEN: ${{ secrets.EXTENSION_REPO_TOKEN }}
+        run: |
+          if [ -z "$EXTENSION_REPO_TOKEN" ]; then
+            echo "::notice::EXTENSION_REPO_TOKEN is not set; extension tests are skipped."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git -c "url.https://x-access-token:${EXTENSION_REPO_TOKEN}@github.com/.insteadOf=https://github.com/" \
+            submodule update --init extension
+          echo "available=true" >> "$GITHUB_OUTPUT"
 
       - name: Setup Python ${{ env.PYTHON_VERSION }}
         uses: actions/setup-python@v6
@@ -59,6 +80,14 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m unittest discover -s tests -v
+
+      - name: Extension syntax check and unit tests
+        if: steps.ext.outputs.available == 'true' && runner.os == 'Linux'
+        working-directory: extension
+        run: |
+          npm ci --no-audit --no-fund
+          npm run check
+          npm test
 
       - name: Build native SwiftUI frontend (macOS)
         if: runner.os == 'macOS' && hashFiles('macos/NiziPOSConnectorApp/Package.swift') != ''
