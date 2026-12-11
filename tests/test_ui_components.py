@@ -1,9 +1,13 @@
+import os
+import sys
 import unittest
 from unittest.mock import patch, MagicMock
 from PyQt6.QtWidgets import QApplication, QLineEdit
 from PyQt6.QtCore import Qt, QPoint, QEvent
 from PyQt6.QtGui import QWheelEvent, QGuiApplication
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from security import CUSTOM_API_KEY_MAX_LEN
 from ui_components import ModernPromptDialog, BleChangePinDialog, CustomApiKeyDialog
 from ui_app import SafeComboBox, SafeSlider

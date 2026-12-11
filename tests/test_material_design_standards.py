@@ -3,11 +3,14 @@ Formal automated test suite verifying Material Design iconography and aesthetic 
 across both Desktop Qt GUI and Embedded Web Dashboard.
 """
 
+import os
 import sys
 import unittest
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication, QPushButton
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from ui_app import TrayFlyout
 from device_manager import DeviceManager
 

@@ -1,7 +1,11 @@
 """SemVer parsing and precedence shared by application OTA and firmware checks (ISO/IEC 25010 functional correctness)."""
 
+import os
+import sys
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from ota.versioning import Version, is_newer, parse_version
 
 
