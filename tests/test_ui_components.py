@@ -4,6 +4,7 @@ from PyQt6.QtWidgets import QApplication, QLineEdit
 from PyQt6.QtCore import Qt, QPoint, QEvent
 from PyQt6.QtGui import QWheelEvent, QGuiApplication
 
+from security import CUSTOM_API_KEY_MAX_LEN
 from ui_components import ModernPromptDialog, BleChangePinDialog, CustomApiKeyDialog
 from ui_app import SafeComboBox, SafeSlider
 from theme_support import prefers_light_theme, get_flyout_stylesheet, get_theme_tokens
@@ -73,15 +74,15 @@ class TestSubtleHoverTokens(unittest.TestCase):
 
     def test_subtle_hover_tokens_not_red(self):
         light_tokens = get_theme_tokens(is_light=True)
-        self.assertEqual(light_tokens["border_hover"], "#cbd5e1")
-        self.assertEqual(light_tokens["secondary_hover_border"], "#cbd5e1")
-        self.assertEqual(light_tokens["radio_hover_border"], "#cbd5e1")
+        self.assertEqual(light_tokens["border_hover"], "#C7C7CC")
+        self.assertEqual(light_tokens["secondary_hover_border"], "#C7C7CC")
+        self.assertEqual(light_tokens["radio_hover_border"], "#C7C7CC")
         self.assertNotEqual(light_tokens["border_hover"], "#fca5a5")
 
         dark_tokens = get_theme_tokens(is_light=False)
-        self.assertEqual(dark_tokens["border_hover"], "#475569")
-        self.assertEqual(dark_tokens["secondary_hover_border"], "#475569")
-        self.assertEqual(dark_tokens["radio_hover_border"], "#475569")
+        self.assertEqual(dark_tokens["border_hover"], "#48484A")
+        self.assertEqual(dark_tokens["secondary_hover_border"], "#48484A")
+        self.assertEqual(dark_tokens["radio_hover_border"], "#48484A")
 
 
 class TestModernPromptDialog(unittest.TestCase):
@@ -138,7 +139,6 @@ class TestBleChangePinDialog(unittest.TestCase):
         self.assertEqual(dlg.new_pin, "5678")
 
     def test_pin_visibility_toggle(self):
-        from PyQt6.QtWidgets import QLineEdit
         dlg = BleChangePinDialog()
         # Verify initial state is password
         self.assertEqual(dlg.old_pin_input.echoMode(), QLineEdit.EchoMode.Password)
@@ -184,24 +184,48 @@ class TestSettingsDialog(unittest.TestCase):
 
         dlg = SettingsDialog()
 
-        # Test adding origin
+        # Test adding origin rejected on prompt
         initial_count = dlg.origins_list.count()
         dlg.new_origin_input.setText("https://test-portal.example.com")
-        dlg._add_origin()
-        self.assertEqual(dlg.origins_list.count(), initial_count + 1)
-        self.assertEqual(dlg.new_origin_input.text(), "")
+        with patch("ui_components.ModernPromptDialog.exec"), \
+             patch("ui_components.ModernPromptDialog.is_accepted", new_callable=lambda: False), \
+             patch.object(dlg.config, "set_cors_settings") as mock_set:
+            dlg._add_origin()
+            self.assertEqual(dlg.origins_list.count(), initial_count)
+            mock_set.assert_not_called()
 
-        # Test removing selected origin
+        # Test adding origin accepted on prompt (adds and persists immediately)
+        with patch("ui_components.ModernPromptDialog.exec"), \
+             patch("ui_components.ModernPromptDialog.is_accepted", new_callable=lambda: True), \
+             patch.object(dlg.config, "set_cors_settings") as mock_set:
+            dlg._add_origin()
+            self.assertEqual(dlg.origins_list.count(), initial_count + 1)
+            self.assertEqual(dlg.new_origin_input.text(), "")
+            mock_set.assert_called_once()
+
+        # Test removing selected origin rejected on prompt
         dlg.origins_list.setCurrentRow(dlg.origins_list.count() - 1)
-        dlg._remove_origin()
-        self.assertEqual(dlg.origins_list.count(), initial_count)
+        with patch("ui_components.ModernPromptDialog.exec"), \
+             patch("ui_components.ModernPromptDialog.is_accepted", new_callable=lambda: False), \
+             patch.object(dlg.config, "set_cors_settings") as mock_set:
+            dlg._remove_origin()
+            self.assertEqual(dlg.origins_list.count(), initial_count + 1)
+            mock_set.assert_not_called()
+
+        # Test removing selected origin accepted on prompt (removes and persists immediately)
+        with patch("ui_components.ModernPromptDialog.exec"), \
+             patch("ui_components.ModernPromptDialog.is_accepted", new_callable=lambda: True), \
+             patch.object(dlg.config, "set_cors_settings") as mock_set:
+            dlg._remove_origin()
+            self.assertEqual(dlg.origins_list.count(), initial_count)
+            mock_set.assert_called_once()
 
         # Test copy key
         clipboard = QGuiApplication.clipboard()
         with patch.object(clipboard, "setText") as mock_set:
             dlg._copy_key()
             mock_set.assert_called_once_with(config.api_key)
-            self.assertEqual(dlg.btn_copy_key.text(), "Copied!")
+            self.assertEqual(dlg.btn_copy_key.text(), "Copied")
 
         # Test regenerate key rejected (no key changed)
         with patch("ui_components.ModernPromptDialog.exec"), \
@@ -265,10 +289,9 @@ class TestSettingsDialog(unittest.TestCase):
 class TestCustomApiKeyDialog(unittest.TestCase):
 
     def test_dialog_initial_state(self):
-        from PyQt6.QtWidgets import QLineEdit
         dlg = CustomApiKeyDialog()
         self.assertEqual(dlg.key_input.text(), "")
-        self.assertEqual(dlg.key_input.maxLength(), 32)
+        self.assertEqual(dlg.key_input.maxLength(), CUSTOM_API_KEY_MAX_LEN)
         self.assertEqual(dlg.key_input.echoMode(), QLineEdit.EchoMode.Normal)
         self.assertFalse(dlg.is_accepted)
         self.assertTrue(dlg.error_lbl.isHidden())
@@ -290,7 +313,7 @@ class TestCustomApiKeyDialog(unittest.TestCase):
         save_btn.click()
         self.assertFalse(dlg.is_accepted)
         self.assertFalse(dlg.error_lbl.isHidden())
-        self.assertIn("between 16 and 32", dlg.error_lbl.text())
+        self.assertIn("between 16 and 128", dlg.error_lbl.text())
 
         # 3. Purely letters (no digits or symbols)
         dlg.key_input.setText("somelongalphabeticpass")

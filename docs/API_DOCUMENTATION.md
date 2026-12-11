@@ -21,7 +21,7 @@ Every REST and WebSocket request to `http://127.0.0.1:9121` requires authenticat
    - In multi-lane retail setups (e.g. supermarkets, multi-counter restaurants, or multi-branch stores), generating and configuring a different random dynamic token *per device/workstation* creates severe operational maintenance overhead when integrating POS billing systems.
    - Setting a verified custom key allows store administrators to configure a uniform, secure integration key across all checkout lanes and POS terminals without having to extract and manage distinct per-device tokens manually.
    - In the Desktop App, open **Settings** and click **"Set Custom Key"**.
-   - **Key Validation Standards:** Must be between 16 and 32 characters and passes algorithmic mathematical validation:
+   - **Key Validation Standards:** Must be between 16 and 128 characters and passes algorithmic mathematical validation:
      - **Shannon Entropy Analysis:** Enforces minimum information density ($\ge 2.2$ bits/symbol and $\ge 20.0$ bits total entropy) to mathematically reject low-entropy inputs.
      - **ASCII Delta Arithmetic:** Strict rejection of ascending/descending character runs (e.g. `1234`, `abcd`, `4321`) via first-order difference analysis ($\Delta_i \in \{+1, -1\}$).
      - **Periodicity Decomposition:** Mathematically detects and rejects repeating cyclical chunks (e.g. `a1a1a1a1`, `term1term1`).

@@ -59,107 +59,128 @@ class TestDialogLayoutAndPaddingQA(unittest.TestCase):
         return dialog.height() - btn_bottom
 
     def test_modern_prompt_dialog_geometry_and_clearance(self):
-        """Prompt dialog must have >=420px width, >=36px button height, and >=24px bottom clearance."""
+        """Prompt dialog must maintain compact width (>=340px), >=30px SwiftUI button height, and >=16px bottom clearance."""
         dlg = ModernPromptDialog(
             title="Exit",
             headline_text="Exit Nizi POS Connector",
-            info_text="Terminates active hardware connections and background API services.",
+            info_text="Disconnect device and stop local service.",
             yes_text="Exit",
             no_text="Cancel",
         )
         dlg.show()
         app.processEvents()
 
-        self.assertGreaterEqual(dlg.width(), 420)
-        self.assertGreaterEqual(dlg.height(), 160)
+        self.assertGreaterEqual(dlg.width(), 340)
+        self.assertLessEqual(dlg.width(), 400)
 
         yes_btn = dlg.findChild(QPushButton, "yesBtn")
         no_btn = dlg.findChild(QPushButton, "noBtn")
         self.assertIsNotNone(yes_btn)
         self.assertIsNotNone(no_btn)
 
-        # Touch/click target minimum height
-        self.assertGreaterEqual(yes_btn.height(), 36)
-        self.assertGreaterEqual(no_btn.height(), 36)
+        # Touch/click target minimum height (aligned with SwiftUI 30px control scale)
+        self.assertGreaterEqual(yes_btn.height(), 30)
+        self.assertGreaterEqual(no_btn.height(), 30)
 
         # Vertical bottom clearance
         clearance = self._get_bottom_clearance(dlg, yes_btn)
         self.assertGreaterEqual(
-            clearance, 24, f"Prompt bottom clearance {clearance}px is less than 24px requirement"
+            clearance, 16, f"Prompt bottom clearance {clearance}px is less than 16px requirement"
         )
         dlg.close()
 
     def test_custom_api_key_dialog_geometry_and_clearance(self):
-        """Custom API Key dialog must maintain >=480px width, >=36px button height, and >=24px bottom clearance."""
+        """Custom API Key dialog must maintain compact width (>=380px), >=30px SwiftUI button height, and >=16px bottom clearance."""
         dlg = CustomApiKeyDialog()
         dlg.show()
         app.processEvents()
 
-        self.assertGreaterEqual(dlg.width(), 480)
+        self.assertGreaterEqual(dlg.width(), 380)
+        self.assertLessEqual(dlg.width(), 440)
 
         save_btn = dlg.findChild(QPushButton, "saveBtn")
         cancel_btn = dlg.findChild(QPushButton, "cancelBtn")
         self.assertIsNotNone(save_btn)
         self.assertIsNotNone(cancel_btn)
 
-        self.assertGreaterEqual(save_btn.height(), 36)
-        self.assertGreaterEqual(cancel_btn.height(), 36)
+        self.assertGreaterEqual(save_btn.height(), 30)
+        self.assertGreaterEqual(cancel_btn.height(), 30)
 
         clearance = self._get_bottom_clearance(dlg, save_btn)
         self.assertGreaterEqual(
-            clearance, 24, f"Custom API Key bottom clearance {clearance}px is less than 24px requirement"
+            clearance, 16, f"Custom API Key bottom clearance {clearance}px is less than 16px requirement"
         )
         dlg.close()
 
     def test_ble_change_pin_dialog_geometry_and_clearance(self):
-        """Change BLE PIN dialog must maintain >=420px width, >=36px button height, and >=24px bottom clearance."""
+        """Change BLE PIN dialog must maintain compact width (>=350px), >=30px SwiftUI button height, and >=16px bottom clearance."""
         dlg = BleChangePinDialog()
         dlg.show()
         app.processEvents()
 
-        self.assertGreaterEqual(dlg.width(), 420)
+        self.assertGreaterEqual(dlg.width(), 350)
+        self.assertLessEqual(dlg.width(), 410)
 
         change_btn = dlg.findChild(QPushButton, "yesBtn")
         cancel_btn = dlg.findChild(QPushButton, "noBtn")
         self.assertIsNotNone(change_btn)
         self.assertIsNotNone(cancel_btn)
 
-        self.assertGreaterEqual(change_btn.height(), 36)
-        self.assertGreaterEqual(cancel_btn.height(), 36)
+        self.assertGreaterEqual(change_btn.height(), 30)
+        self.assertGreaterEqual(cancel_btn.height(), 30)
 
         clearance = self._get_bottom_clearance(dlg, change_btn)
         self.assertGreaterEqual(
-            clearance, 24, f"Change PIN bottom clearance {clearance}px is less than 24px requirement"
+            clearance, 16, f"Change PIN bottom clearance {clearance}px is less than 16px requirement"
         )
         dlg.close()
 
     def test_settings_dialog_geometry_and_clearance(self):
-        """Settings dialog must maintain >=500px width, >=36px button height, and >=24px bottom clearance."""
+        """Settings dialog must maintain compact width (>=440px), >=30px SwiftUI button height, and >=16px bottom clearance."""
         dlg = SettingsDialog()
         dlg.show()
         app.processEvents()
 
-        self.assertGreaterEqual(dlg.width(), 500)
+        self.assertGreaterEqual(dlg.width(), 440)
+        self.assertLessEqual(dlg.width(), 500)
 
         save_btn = dlg.findChild(QPushButton, "saveBtn")
         cancel_btn = dlg.findChild(QPushButton, "cancelBtn")
         self.assertIsNotNone(save_btn)
         self.assertIsNotNone(cancel_btn)
 
-        self.assertGreaterEqual(save_btn.height(), 36)
-        self.assertGreaterEqual(cancel_btn.height(), 36)
+        self.assertGreaterEqual(save_btn.height(), 30)
+        self.assertGreaterEqual(cancel_btn.height(), 30)
 
         clearance = self._get_bottom_clearance(dlg, save_btn)
         self.assertGreaterEqual(
-            clearance, 24, f"Settings bottom clearance {clearance}px is less than 24px requirement"
+            clearance, 16, f"Settings bottom clearance {clearance}px is less than 16px requirement"
         )
         dlg.close()
 
     def test_modern_progress_dialog_touch_targets(self):
         """Progress dialog cancel button meets touch target height requirements."""
-        dlg = ModernProgressDialog(title="Software Update", label_text="Downloading...", min_width=440)
-        self.assertGreaterEqual(dlg.minimumWidth(), 440)
+        dlg = ModernProgressDialog(title="Software Update", label_text="Downloading...", min_width=360)
+        self.assertGreaterEqual(dlg.minimumWidth(), 360)
         dlg.close()
+
+    def test_settings_dialog_live_theme_refresh_updates_all_titles(self):
+        """Switching theme inside SettingsDialog updates every title/label inline color cleanly."""
+        dlg = SettingsDialog()
+        try:
+            dark_primary = get_theme_tokens(False)["text_primary"].lower()
+            light_primary = get_theme_tokens(True)["text_primary"].lower()
+            dlg._on_theme_segmented_changed(2)  # Dark
+            self.assertIn(dark_primary, dlg._key_section_lbl.styleSheet().lower())
+            self.assertIn(dark_primary, dlg._legacy_title.styleSheet().lower())
+            self.assertIn(dark_primary, dlg._policy_lbl.styleSheet().lower())
+            dlg._on_theme_segmented_changed(1)  # Light
+            self.assertIn(light_primary, dlg._key_section_lbl.styleSheet().lower())
+            self.assertIn(light_primary, dlg._legacy_title.styleSheet().lower())
+            self.assertIn(light_primary, dlg._policy_lbl.styleSheet().lower())
+        finally:
+            dlg._on_theme_segmented_changed(0)  # Restore auto
+            dlg.close()
 
 
 class TestThemeDesignSystemQA(unittest.TestCase):
@@ -183,17 +204,30 @@ class TestThemeDesignSystemQA(unittest.TestCase):
         return (lighter + 0.05) / (darker + 0.05)
 
     def test_theme_color_contrast_wcag_standards(self):
-        """Primary text contrast against background must exceed 4.5:1 (WCAG AA)."""
+        """Primary and semantic surface text contrast must meet 4.5:1 (WCAG AA)."""
         for is_light in (False, True):
             tokens = get_theme_tokens(is_light)
             mode_name = "Light" if is_light else "Dark"
 
-            contrast = self._contrast_ratio(tokens["text_primary"], tokens["window_bg"])
-            self.assertGreaterEqual(
-                contrast,
-                4.5,
-                f"{mode_name} mode text_primary ({tokens['text_primary']}) vs window_bg ({tokens['window_bg']}) ratio {contrast:.2f}:1 is below 4.5:1",
-            )
+            checks = [
+                ("text_primary / window_bg", tokens["text_primary"], tokens["window_bg"]),
+                ("text_primary / card_bg", tokens["text_primary"], tokens["card_bg"]),
+                ("text_muted / card_bg", tokens["text_muted"], tokens["card_bg"]),
+                ("text_muted / segmented_track", tokens["text_muted"], tokens["segmented_track"]),
+                ("#FFFFFF / accent", "#FFFFFF", tokens["accent"]),
+                ("accent_tint_text / accent_tint_bg", tokens["accent_tint_text"], tokens["accent_tint_bg"]),
+                ("danger_text / secondary_bg", tokens["danger_text"], tokens["secondary_bg"]),
+                ("warning_text / warning_bg", tokens["warning_text"], tokens["warning_bg"]),
+                ("success_text / success_bg", tokens["success_text"], tokens["success_bg"]),
+                ("placeholder / input_bg", tokens["placeholder"], tokens["input_bg"]),
+            ]
+            for pair_name, fg, bg in checks:
+                contrast = self._contrast_ratio(str(fg), str(bg))
+                self.assertGreaterEqual(
+                    contrast,
+                    4.5,
+                    f"{mode_name} mode {pair_name} ({fg} on {bg}) ratio {contrast:.2f}:1 is below 4.5:1",
+                )
 
     def test_no_unsupported_css_properties_in_stylesheets(self):
         """Qt stylesheet parser does not support CSS3 filter, transform, or keyframes."""
@@ -289,7 +323,8 @@ class TestInteractiveComponentsQA(unittest.TestCase):
         save_btn.click()
         self.assertFalse(dlg.is_accepted)
         self.assertFalse(dlg.error_lbl.isHidden())
-        self.assertIn("#ef4444", dlg.error_lbl.styleSheet())
+        ss = dlg.error_lbl.styleSheet()
+        self.assertTrue("#D70015" in ss or "#FF6961" in ss)
         dlg.close()
 
     def test_settings_dialog_active_key_badge_distinction(self):
@@ -300,13 +335,21 @@ class TestInteractiveComponentsQA(unittest.TestCase):
         with patch.object(type(dlg.config), "is_custom_api_key", new_callable=lambda: False):
             dlg._update_key_badge()
             self.assertIn("Auto-Generated", dlg.key_badge.text())
-            self.assertIn("#38bdf8", dlg.key_badge.styleSheet())
+            ss = dlg.key_badge.styleSheet()
+            self.assertTrue(
+                get_theme_tokens(True)["accent_tint_text"].lower() in ss.lower()
+                or get_theme_tokens(False)["accent_tint_text"].lower() in ss.lower()
+            )
 
         # Custom merchant key mode
         with patch.object(type(dlg.config), "is_custom_api_key", new_callable=lambda: True):
             dlg._update_key_badge()
             self.assertIn("Custom Merchant Key", dlg.key_badge.text())
-            self.assertIn("#10b981", dlg.key_badge.styleSheet())
+            ss = dlg.key_badge.styleSheet()
+            self.assertTrue(
+                get_theme_tokens(True)["success_text"].lower() in ss.lower()
+                or get_theme_tokens(False)["success_text"].lower() in ss.lower()
+            )
         dlg.close()
 
 
@@ -327,7 +370,7 @@ class TestMicrocopyAndToneQA(unittest.TestCase):
         exit_dlg = ModernPromptDialog(
             title="Exit",
             headline_text="Exit Nizi POS Connector",
-            info_text="Terminates active hardware connections and background API services.",
+            info_text="Disconnect device and stop local service.",
             yes_text="Exit",
             no_text="Cancel",
         )
@@ -400,7 +443,7 @@ class TestVisualSmokeRenderingQA(unittest.TestCase):
                     f"qa_prompt_exit{suffix}": ModernPromptDialog(
                         title="Exit",
                         headline_text="Exit Nizi POS Connector",
-                        info_text="Terminates active hardware connections and background API services.",
+                        info_text="Disconnect device and stop local service.",
                         yes_text="Exit",
                         no_text="Cancel",
                     ),
@@ -415,8 +458,8 @@ class TestVisualSmokeRenderingQA(unittest.TestCase):
 
                     pixmap = dlg.grab()
                     self.assertFalse(pixmap.isNull())
-                    self.assertGreater(pixmap.width(), 350)
-                    self.assertGreater(pixmap.height(), 150)
+                    self.assertGreaterEqual(pixmap.width(), 340)
+                    self.assertGreaterEqual(pixmap.height(), 130)
 
                     out_file = self.artifacts_dir / f"{name}.png"
                     saved = pixmap.save(out_file.as_posix())
@@ -448,6 +491,79 @@ class TestVisualSmokeRenderingQA(unittest.TestCase):
         self.assertTrue(out_file.exists())
         self.assertGreater(out_file.stat().st_size, 1000)
         win.close()
+
+    def test_all_modal_descriptions_fit_single_line(self):
+        """All modal description and error labels must fit cleanly on a single line without wrapping."""
+        from PyQt6.QtGui import QFontDatabase, QFontMetrics
+        from ui_components import elide_middle
+
+        has_system_fonts = bool(QFontDatabase.families())
+
+        def _assert_single_line(label, ctx):
+            text = label.text()
+            self.assertLessEqual(len(text), 56, f"{ctx} exceeds compact char cap: {text!r}")
+            fm = QFontMetrics(label.font())
+            is_proportional = has_system_fonts and fm.horizontalAdvance("i") < fm.horizontalAdvance("W")
+            if is_proportional:
+                adv = fm.horizontalAdvance(text)
+                self.assertLessEqual(
+                    adv,
+                    label.width(),
+                    f"{ctx} wrapped ({adv}px > {label.width()}px): {text!r}",
+                )
+
+        cases = [
+            ("Exit", "Exit Nizi POS Connector", "Disconnect device and stop local service."),
+            ("BLE Security Warning", "Default BLE PIN Active", "Default BLE PIN active. Set a custom PIN."),
+            ("Reset BLE PIN", "Reset BLE PIN", "Restore factory BLE PIN and reboot device."),
+            ("Revert to Auto Key", "Revert to Auto Key", "Restore an auto-generated 256-bit API key."),
+            ("Regenerate API Key", "Regenerate API Key", "Replace active key and reconnect apps."),
+            ("Custom API Key", "Apply Custom Key", "Apply custom key and reconnect apps."),
+            ("Add Origin", "Add Origin", f"Allow {elide_middle('https://nagarik.gibl.com.np', 30)}."),
+            ("Remove Origin", "Remove Origin", f"Remove {elide_middle('https://nagarik.gibl.com.np', 28)}."),
+            ("Save Settings", "Save Origin Policy", "Save updated CORS origins."),
+            ("Update", "Update Available", "Install v2.4.10 (current: v2.4.9)."),
+        ]
+        for title, headline, info in cases:
+            dlg = ModernPromptDialog(
+                title=title,
+                headline_text=headline,
+                info_text=info,
+                yes_text="OK",
+                no_text="Cancel",
+            )
+            dlg.show()
+            app.processEvents()
+            _assert_single_line(dlg.info_label, f"Prompt({title})")
+            dlg.close()
+
+        for fixed_dlg in (BleChangePinDialog(), CustomApiKeyDialog()):
+            fixed_dlg.show()
+            app.processEvents()
+            _assert_single_line(fixed_dlg.info_label, type(fixed_dlg).__name__)
+            fixed_dlg.close()
+
+        key_dlg = CustomApiKeyDialog()
+        key_dlg.show()
+        app.processEvents()
+        save_btn = key_dlg.findChild(QPushButton, "saveBtn")
+        for bad_key in ("short", "abcdefghijklmnopq", "pos_branch_1234_key", "tok1tok1tok1tok1", "aaaaaaaaaaaaaaa1"):
+            key_dlg.key_input.setText(bad_key)
+            save_btn.click()
+            app.processEvents()
+            _assert_single_line(key_dlg.error_lbl, f"CustomApiKeyDialog.error({bad_key})")
+        key_dlg.close()
+
+        settings_dlg = SettingsDialog()
+        settings_dlg.show()
+        app.processEvents()
+        _assert_single_line(settings_dlg._legacy_desc, "SettingsDialog._legacy_desc")
+        for bad_origin in ("", "ftp://invalid"):
+            settings_dlg.new_origin_input.setText(bad_origin)
+            settings_dlg._add_origin()
+            app.processEvents()
+            _assert_single_line(settings_dlg.cors_error_lbl, f"SettingsDialog.cors_error({bad_origin!r})")
+        settings_dlg.close()
 
 
 if __name__ == "__main__":

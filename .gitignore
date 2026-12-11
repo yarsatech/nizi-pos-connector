@@ -6,5 +6,6 @@
 /dist
 /scratch
 /.agents
+/macos/NiziPOSConnectorApp/.build
 .DS_Store
 *.log

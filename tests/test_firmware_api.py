@@ -18,13 +18,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ota.firmware_api import (
     extract_model_code,
     _strip_firmware_prefix,
-    _parse_version_tuple,
-    _is_newer,
     build_update_url,
     get_firmware_by_model,
     check_update_available,
     _FIRMWARE_UPDATE_PAGE,
 )
+from ota.versioning import is_newer
 
 
 # ── extract_model_code ────────────────────────────────────────────────────────
@@ -95,56 +94,22 @@ class TestStripFirmwarePrefix(unittest.TestCase):
         self.assertEqual(result, "")
 
 
-# ── _parse_version_tuple ──────────────────────────────────────────────────────
+# ── Firmware version comparison (generic SemVer rules: tests/test_versioning.py) ──
 
-class TestParseVersionTuple(unittest.TestCase):
-
-    def test_plain_version(self):
-        self.assertEqual(_parse_version_tuple("2.0.0"), (2, 0, 0))
-
-    def test_v_prefixed(self):
-        self.assertEqual(_parse_version_tuple("v1.2.3"), (1, 2, 3))
-
-    def test_capital_v(self):
-        self.assertEqual(_parse_version_tuple("V1.2.3"), (1, 2, 3))
-
-    def test_two_part(self):
-        self.assertEqual(_parse_version_tuple("1.5"), (1, 5))
-
-    def test_empty(self):
-        self.assertEqual(_parse_version_tuple(""), ())
-
-    def test_none(self):
-        self.assertEqual(_parse_version_tuple(None), ())
-
-
-# ── _is_newer ─────────────────────────────────────────────────────────────────
-
-class TestIsNewer(unittest.TestCase):
-
-    def test_newer_patch(self):
-        self.assertTrue(_is_newer("2.0.1", "2.0.0"))
-
-    def test_newer_minor(self):
-        self.assertTrue(_is_newer("1.3.0", "1.2.0"))
-
-    def test_newer_major(self):
-        self.assertTrue(_is_newer("3.0.0", "2.9.9"))
-
-    def test_same_version(self):
-        self.assertFalse(_is_newer("2.0.0", "2.0.0"))
-
-    def test_older(self):
-        self.assertFalse(_is_newer("1.9.9", "2.0.0"))
+class TestFirmwareVersionComparison(unittest.TestCase):
 
     def test_api_version_vs_device(self):
         # API: FW-B31-v1.2.0 stripped → 1.2.0 vs device: 1.1.0
         latest = _strip_firmware_prefix("FW-B31-v1.2.0")
-        self.assertTrue(_is_newer(latest, "1.1.0"))
+        self.assertTrue(is_newer(latest, "1.1.0"))
 
     def test_device_up_to_date(self):
         latest = _strip_firmware_prefix("FW-B31-v1.2.0")
-        self.assertFalse(_is_newer(latest, "1.2.0"))
+        self.assertFalse(is_newer(latest, "1.2.0"))
+
+    def test_prefixed_identifier_skips_model_digits(self):
+        self.assertTrue(is_newer("FW-B31-v1.2.0", "1.1.9"))
+        self.assertFalse(is_newer("FW-B31-v1.2.0", "FW-B31-v1.2.0"))
 
 
 # ── build_update_url ──────────────────────────────────────────────────────────
@@ -369,16 +334,4 @@ class TestCheckUpdateAvailable(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    loader = unittest.TestLoader()
-    suite = unittest.TestSuite()
-    suite.addTests(loader.loadTestsFromTestCase(TestExtractModelCode))
-    suite.addTests(loader.loadTestsFromTestCase(TestStripFirmwarePrefix))
-    suite.addTests(loader.loadTestsFromTestCase(TestParseVersionTuple))
-    suite.addTests(loader.loadTestsFromTestCase(TestIsNewer))
-    suite.addTests(loader.loadTestsFromTestCase(TestBuildUpdateUrl))
-    suite.addTests(loader.loadTestsFromTestCase(TestGetFirmwareByModel))
-    suite.addTests(loader.loadTestsFromTestCase(TestCheckUpdateAvailable))
-
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(suite)
-    sys.exit(0 if result.wasSuccessful() else 1)
+    unittest.main()

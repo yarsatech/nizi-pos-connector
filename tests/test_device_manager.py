@@ -9,7 +9,12 @@ from unittest.mock import MagicMock, patch
 # Add project root to sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from device_manager import DeviceManager
+from device_manager import (
+    DeviceManager,
+    compress_jpeg_for_device,
+    get_device_capabilities,
+    resolve_screen_dimensions,
+)
 
 
 class TestDeviceManagerHelpers(unittest.TestCase):
@@ -22,11 +27,58 @@ class TestDeviceManagerHelpers(unittest.TestCase):
         self.assertEqual(self.device._extract_device_id("NIZI_POS_B30"), "NIZIPOSB30")
         self.assertEqual(self.device._extract_device_id("nizipos_b32"), "NIZIPOSB32")
         self.assertEqual(self.device._extract_device_id("nizi_pos_b33"), "NIZIPOSB33")
+        self.assertEqual(self.device._extract_device_id("NIZIPOSB32"), "NIZIPOSB32")
+        self.assertEqual(self.device._extract_device_id("NIZI-POS-B30"), "NIZIPOSB30")
+        self.assertEqual(self.device._extract_device_id("DEVICE_ID: NIZIPOSB33"), "NIZIPOSB33")
 
     def test_extract_device_id_invalid(self):
         self.assertIsNone(self.device._extract_device_id(""))
         self.assertIsNone(self.device._extract_device_id(None))
         self.assertIsNone(self.device._extract_device_id("OTHER_DEVICE"))
+
+    def test_model_property(self):
+        self.device._device_id = "NIZIPOSB32"
+        self.assertEqual(self.device.model, "B32")
+        self.device._device_id = None
+        self.assertIsNone(self.device.model)
+
+    def test_read_device_id_drains_leading_lines(self):
+        ser = MagicMock()
+        ser.in_waiting = 12
+        ser.readline.side_effect = [b"\r\n", b"BOOT_OK\r\n", b"NIZIPOSB32\r\n"]
+        dev_id, raw = self.device._read_device_id_from_serial(ser)
+        self.assertEqual(dev_id, "NIZIPOSB32")
+        self.assertEqual(raw, "NIZIPOSB32")
+
+    def test_model_screen_and_buzzer_capabilities(self):
+        for model in ("B30", "B31"):
+            caps = get_device_capabilities(f"NIZI_POS_{model}")
+            self.assertEqual(caps["size"], (240, 320))
+            self.assertEqual(caps["screen_index"], 0)
+            self.assertEqual(caps["has_buzzer"], model == "B30")
+
+        for model in ("B32", "B33"):
+            caps = get_device_capabilities(f"NIZIPOS{model}")
+            self.assertEqual(caps["size"], (320, 480))
+            self.assertEqual(caps["screen_index"], 1)
+            self.assertEqual(caps["has_buzzer"], model == "B32")
+
+        self.assertIsNone(get_device_capabilities("UNKNOWN"))
+
+    def test_resolve_screen_dimensions_and_jpeg_compression(self):
+        import io
+        from PIL import Image
+
+        self.assertEqual(resolve_screen_dimensions("B30/B31 (240×320)"), (240, 320))
+        self.assertEqual(resolve_screen_dimensions("B32/B33 (320×480)"), (320, 480))
+        self.assertEqual(resolve_screen_dimensions("320x480", cap_bounds=(10, 800)), (320, 480))
+        self.assertEqual(resolve_screen_dimensions("240x320", cap_bounds=(10, 800)), (240, 320))
+
+        buf = io.BytesIO()
+        Image.new("RGBA", (640, 480), (15, 90, 200, 255)).save(buf, format="PNG")
+        out = compress_jpeg_for_device(buf.getvalue(), 320, 480)
+        self.assertLessEqual(len(out), 30 * 1024)
+        self.assertEqual(Image.open(io.BytesIO(out)).size, (320, 480))
 
 
 class TestDeviceManagerCommands(unittest.TestCase):

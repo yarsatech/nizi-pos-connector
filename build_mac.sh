@@ -1,6 +1,6 @@
 #!/bin/bash
 # -----------------------------------------------------------------------------
-# NiziPOS macOS Package Builder
+# Nizi POS Connector macOS Package Builder
 # Builds the macOS .app bundle and packages it into a .pkg installer.
 # -----------------------------------------------------------------------------
 
@@ -23,34 +23,49 @@ MAIN_EXE_BASENAME=$(read_config "main_exe_basename")
 APP_NAME="$MAIN_EXE_BASENAME"
 APP_DISPLAY="$APP_FULL_NAME"
 
-# App version can be read from config.json, or passed via second parameter / env var
-APP_VERSION=$(read_config "version")
-APP_VERSION="${2:-${APP_VERSION:-1.0.0}}"
+# Release version: NIZI_BUILD_VERSION, else the positional argument ($2 after "dist", or $1),
+# else config.json. build.spec stamps it (and NIZI_POS_CONNECTOR_GITHUB_REPO) into the
+# bundled config.json; pkgbuild only accepts the numeric core.
+if [ "$1" = "dist" ] || [ -z "$1" ]; then
+    ARG_VERSION="${2:-}"
+else
+    ARG_VERSION="$1"
+fi
+export NIZI_BUILD_VERSION="${NIZI_BUILD_VERSION:-${ARG_VERSION:-$(read_config "version")}}"
+APP_VERSION="$(echo "$NIZI_BUILD_VERSION" | sed -E 's/[^0-9.].*$//; s/\.$//')"
+APP_VERSION="${APP_VERSION:-0.0.0}"
 
 echo "============================================="
 echo " Building macOS Installer for $APP_DISPLAY"
-echo " Version: $APP_VERSION"
+echo " Version: $NIZI_BUILD_VERSION (package $APP_VERSION)"
 echo "============================================="
 
 # --- 2. Setup Virtual Environment & Install Dependencies ---
-echo "Setting up python virtual environment..."
-if [ ! -d "venv" ]; then
-    python3 -m venv venv
+if [ -n "${VIRTUAL_ENV:-}" ] || [ "${CI:-}" = "true" ] || [ "${GITHUB_ACTIONS:-}" = "true" ] || [ "${SKIP_VENV:-0}" = "1" ]; then
+    echo "Using active Python environment ($(python3 --version))..."
+    PYTHON_BIN="python3"
+else
+    echo "Setting up python virtual environment..."
+    if [ ! -d "venv" ]; then
+        python3 -m venv venv
+    fi
+
+    # Activate virtual environment
+    source venv/bin/activate
+
+    echo "Upgrading pip and installing requirements..."
+    pip install --upgrade pip
+    pip install -r requirements.txt
+    PYTHON_BIN="python"
 fi
-
-# Activate virtual environment
-source venv/bin/activate
-
-echo "Upgrading pip and installing requirements..."
-pip install --upgrade pip
-pip install -r requirements.txt
 
 # --- 3. Build macOS Native .icns Icon ---
 echo "Generating macOS native .icns icon..."
-python create_icns.py
+"$PYTHON_BIN" create_icns.py
 
 # --- 4. Build .app Bundle with PyInstaller ---
 echo "Building macOS application bundle with PyInstaller..."
+rm -rf build dist
 pyinstaller --clean -y build.spec
 
 # Verify build output
@@ -59,6 +74,37 @@ if [ ! -d "$APP_BUNDLE_PATH" ]; then
     echo "ERROR: PyInstaller failed to generate .app bundle at '$APP_BUNDLE_PATH'"
     exit 1
 fi
+for required_file in \
+    "$APP_BUNDLE_PATH/Contents/MacOS/${APP_NAME}" \
+    "$APP_BUNDLE_PATH/Contents/MacOS/ota-updater" \
+    "$APP_BUNDLE_PATH/Contents/Resources/config.json" \
+    "$APP_BUNDLE_PATH/Contents/Info.plist"; do
+    if [ ! -e "$required_file" ]; then
+        echo "ERROR: Missing expected bundle file '$required_file'"
+        exit 1
+    fi
+done
+
+# --- 4b. Build & Embed Native SwiftUI Frontend ---
+if [ -d "macos/NiziPOSConnectorApp" ]; then
+    echo "Building native SwiftUI macOS frontend..."
+    SWIFT_ARGS=(-c release)
+    XCODE_PLUGINS="/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
+    if [ -d "$XCODE_PLUGINS" ]; then
+        SWIFT_ARGS+=(-Xswiftc -plugin-path -Xswiftc "$XCODE_PLUGINS")
+    fi
+    (cd macos/NiziPOSConnectorApp && swift build "${SWIFT_ARGS[@]}")
+    SWIFT_BIN="macos/NiziPOSConnectorApp/.build/release/${APP_NAME}"
+    if [ ! -x "$SWIFT_BIN" ]; then
+        echo "ERROR: SwiftUI build failed to produce '$SWIFT_BIN'"
+        exit 1
+    fi
+    mv "$APP_BUNDLE_PATH/Contents/MacOS/${APP_NAME}" "$APP_BUNDLE_PATH/Contents/MacOS/nizi-pos-backend"
+    cp "$SWIFT_BIN" "$APP_BUNDLE_PATH/Contents/MacOS/${APP_NAME}"
+    chmod +x "$APP_BUNDLE_PATH/Contents/MacOS/${APP_NAME}" "$APP_BUNDLE_PATH/Contents/MacOS/nizi-pos-backend"
+    echo "✅ Embedded native SwiftUI UI + headless backend"
+fi
+codesign --force --deep --sign - "$APP_BUNDLE_PATH" >/dev/null 2>&1 || true
 echo "✅ Successfully built: $APP_BUNDLE_PATH"
 
 # --- 5. Prepare Package Staging Directory ---
@@ -70,8 +116,8 @@ rm -rf "$PKG_ROOT" "$PKG_SCRIPTS"
 mkdir -p "$PKG_ROOT/Applications"
 mkdir -p "$PKG_SCRIPTS"
 
-# Copy the .app bundle to /Applications staging dir
-cp -R "$APP_BUNDLE_PATH" "$PKG_ROOT/Applications/"
+# Preserve macOS .app bundle symlinks and metadata cleanly via ditto
+ditto "$APP_BUNDLE_PATH" "$PKG_ROOT/Applications/${APP_NAME}.app"
 
 # --- 6. Create postinstall Script for Auto-Start & Immediate Run ---
 echo "Generating postinstall script..."
@@ -121,24 +167,31 @@ USER_ID=$(id -u "$CURRENT_USER")
 
 echo "Current logged-in user: $CURRENT_USER (UID: $USER_ID)"
 
-# 4. Load agent and launch application immediately in user's GUI session
+# 4. The bundle stays root:wheel: the LaunchAgent starts it for every user, so no single user
+#    may be able to modify it. OTA updates of a root-owned bundle prompt for administrator
+#    approval. Re-assert ownership in case an earlier version handed it to a user.
+if [ -d "/Applications/NiziPOSConnector.app" ]; then
+    chown -R root:wheel "/Applications/NiziPOSConnector.app" || true
+fi
 if [ "$CURRENT_USER" != "loginwindow" ] && [ -n "$CURRENT_USER" ]; then
     # Unload existing launch agent first to avoid duplicate load errors
     echo "Unloading existing LaunchAgent (if any) as $CURRENT_USER..."
-    sudo -u "$CURRENT_USER" launchctl unload "$PLIST_PATH" >/dev/null 2>&1
-    
+    launchctl bootout "gui/$USER_ID" "$PLIST_PATH" >/dev/null 2>&1 || \
+        sudo -u "$CURRENT_USER" launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true
+
     # Load the LaunchAgent in the user's GUI session
     echo "Loading LaunchAgent for $CURRENT_USER..."
-    sudo -u "$CURRENT_USER" launchctl load "$PLIST_PATH"
-    
-    # Add to user's Login Items (Open at Login)
+    launchctl bootstrap "gui/$USER_ID" "$PLIST_PATH" >/dev/null 2>&1 || \
+        sudo -u "$CURRENT_USER" launchctl load "$PLIST_PATH"
+
+    # Best-effort Login Item registration (may require Automation TCC approval on newer macOS)
     echo "Adding NiziPOSConnector to Login Items for $CURRENT_USER..."
-    sudo -u "$CURRENT_USER" osascript -e 'tell application "System Events" to delete (every login item whose name is "NiziPOSConnector")' >/dev/null 2>&1
-    sudo -u "$CURRENT_USER" osascript -e 'tell application "System Events" to make new login item at end with properties {path:"/Applications/NiziPOSConnector.app", name:"NiziPOSConnector", hidden:false}' >/dev/null 2>&1
+    sudo -u "$CURRENT_USER" osascript -e 'tell application "System Events" to delete (every login item whose name is "NiziPOSConnector")' >/dev/null 2>&1 || true
+    sudo -u "$CURRENT_USER" osascript -e 'tell application "System Events" to make new login item at end with properties {path:"/Applications/NiziPOSConnector.app", name:"NiziPOSConnector", hidden:false}' >/dev/null 2>&1 || true
 
     # Launch the application immediately
     echo "Launching NiziPOSConnector app for $CURRENT_USER..."
-    sudo -u "$CURRENT_USER" open -a "/Applications/NiziPOSConnector.app"
+    sudo -u "$CURRENT_USER" open -a "/Applications/NiziPOSConnector.app" || true
 else
     echo "No active GUI session found (user is not logged in). Skipping immediate launch."
 fi

@@ -1,6 +1,6 @@
 #!/bin/bash
 # -----------------------------------------------------------------------------
-# NiziPOS Linux Unified Package Builder
+# Nizi POS Connector Linux Unified Package Builder
 # Consolidates .deb, .rpm, and .tar.zst (Arch) builds.
 # -----------------------------------------------------------------------------
 
@@ -39,6 +39,14 @@ if [ -z "$APP_VERSION" ]; then
     echo "Example: ./build_linux.sh all 1.2.3"
     exit 1
 fi
+# build.spec stamps the bundled config.json from NIZI_BUILD_VERSION.
+export NIZI_BUILD_VERSION="${NIZI_BUILD_VERSION:-$APP_VERSION}"
+
+# Package-format versions: a SemVer pre-release ("2.3.0-rc.1") must sort below its
+# release, which Debian expresses with "~" and RPM/pacman with "~" or "_" respectively.
+DEB_VERSION="${APP_VERSION//-/\~}"
+RPM_VERSION="${APP_VERSION//-/\~}"
+ARCH_VERSION="${APP_VERSION//-/_}"
 
 # Common Metadata
 PUBLISHER=$(read_config "app_author")
@@ -119,7 +127,7 @@ EOF
     INSTALLED_SIZE=$(du -sk "$PKGDIR${INSTALL_PREFIX}" | cut -f1)
     cat >"$PKGDIR/DEBIAN/control" <<EOF
 Package: ${APP_NAME}
-Version: ${APP_VERSION}
+Version: ${DEB_VERSION}
 Section: misc
 Priority: optional
 Architecture: ${ARCHITECTURE_DEB}
@@ -147,15 +155,9 @@ EOF
 #!/bin/bash
 set -e
 if [ "\$1" = "purge" ]; then
+  # Per-user data (API key, settings) under each home directory belongs to the users and is
+  # never removed by the package manager.
   rm -rf "${INSTALL_PREFIX}"
-  for user_home in /home/*; do
-    if [ -d "\$user_home/.config/Nizi POS Connector" ]; then
-      rm -rf "\$user_home/.config/Nizi POS Connector"
-    fi
-  done
-  if [ -d "/root/.config/Nizi POS Connector" ]; then
-    rm -rf "/root/.config/Nizi POS Connector"
-  fi
 fi
 if command -v update-desktop-database &>/dev/null; then
   update-desktop-database /usr/share/applications
@@ -237,7 +239,7 @@ EOF
     SPEC_FILE="${RPMBUILD_DIR}/SPECS/${APP_NAME}.spec"
     cat >"$SPEC_FILE" <<SPECEOF
 Name:           ${APP_NAME}
-Version:        ${APP_VERSION//-/_}
+Version:        ${RPM_VERSION}
 Release:        1
 Summary:        ${DESCRIPTION}
 License:        Proprietary
@@ -265,15 +267,8 @@ if command -v update-desktop-database &>/dev/null; then
     update-desktop-database /usr/share/applications
 fi
 if [ "\$1" = "0" ]; then
+    # Per-user data under home directories is left to its owners.
     rm -rf "${INSTALL_PREFIX}"
-    for user_home in /home/*; do
-        if [ -d "\$user_home/.config/Nizi POS Connector" ]; then
-            rm -rf "\$user_home/.config/Nizi POS Connector"
-        fi
-    done
-    if [ -d "/root/.config/Nizi POS Connector" ]; then
-        rm -rf "/root/.config/Nizi POS Connector"
-    fi
 fi
 
 %files
@@ -362,7 +357,7 @@ EOF
     
     cat >"${PKGDIR}/.PKGINFO" <<EOF
 pkgname = ${APP_NAME}
-pkgver = ${APP_VERSION}
+pkgver = ${ARCH_VERSION}-1
 pkgdesc = ${DESCRIPTION}
 url = ${PUBLISHER_URL}
 builddate = $(date +%s)
@@ -384,15 +379,8 @@ post_install() {
 }
 post_upgrade() { post_install; }
 post_remove() {
+  # Per-user data under home directories is left to its owners.
   rm -rf "${INSTALL_PREFIX}"
-  for user_home in /home/*; do
-    if [ -d "\$user_home/.config/Nizi POS Connector" ]; then
-      rm -rf "\$user_home/.config/Nizi POS Connector"
-    fi
-  done
-  if [ -d "/root/.config/Nizi POS Connector" ]; then
-    rm -rf "/root/.config/Nizi POS Connector"
-  fi
   if command -v update-desktop-database &>/dev/null; then
     update-desktop-database /usr/share/applications
   fi
@@ -402,7 +390,8 @@ EOF
     mkdir -p "$OUTPUT_DIR"
     pushd "$PKGDIR" > /dev/null
     find . -not -name '.PKGINFO' -not -name '.INSTALL' -not -type d -print0 \
-    | tar --zstd -cf "../../${OUTPUT_DIR}/${PKG_FILENAME}" --null -T - --transform 's|^\./||' .PKGINFO .INSTALL
+    | tar --zstd -cf "../../${OUTPUT_DIR}/${PKG_FILENAME}" --owner=0 --group=0 --numeric-owner \
+        --null -T - --transform 's|^\./||' .PKGINFO .INSTALL
     popd > /dev/null
     
     echo "✅ Done: ${OUTPUT_DIR}/${PKG_FILENAME}"

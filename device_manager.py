@@ -2,26 +2,131 @@
 Serial (UART) device manager for the Nizi POS Connector–attached display.
 """
 
+import io
+import logging
+import re
 import struct
-from typing import Optional
 import threading
 import time
-import logging
+from typing import Optional
 
 import serial
 import serial.tools.list_ports
-import re
 
-from ota.firmware_api import check_update_available
+from ota.firmware_api import check_update_available, extract_model_code
 
 logger = logging.getLogger(__name__)
 
+
+def _restore_timeout(ser, timeout) -> None:
+    """Restore a port's read timeout; the device may have been unplugged mid-transfer."""
+    try:
+        ser.timeout = timeout
+    except Exception as exc:
+        logger.debug("Could not restore serial timeout (port gone?): %s", exc)
+
+
+def _frame_verb(frame: str) -> str:
+    """First field of a serial frame (its verb), for logs that must not record payloads."""
+    return (frame or "").split("**", 1)[0][:32]
+
 DEVICE_ID_COMMAND = "DEVICE_ID"
 FIRMWARE_ID_COMMAND = "FIRMWARE_ID"
-# Hardware IDs: `NIZIPOS_B3X` / `NIZI_POS_B3X` (X = 0–9) — UART protocol, not the app display name.
-DEVICE_ID_PATTERN = re.compile(r"NIZI_?POS_B3\d", re.IGNORECASE)
+# Hardware IDs: `NIZIPOSB3X` / `NIZIPOS_B3X` / `NIZI_POS_B3X` (X = 0–9) — UART protocol.
+DEVICE_ID_PATTERN = re.compile(r"NIZI[\s_-]*POS[\s_-]*B3\d", re.IGNORECASE)
 DEFAULT_BAUD_RATE = 115200
 SERIAL_TIMEOUT = 2  # seconds
+
+# Canonical hardware screen-size groups and per-model capabilities
+SCREEN_SIZE_240X320: tuple[int, int] = (240, 320)
+SCREEN_SIZE_320X480: tuple[int, int] = (320, 480)
+SCREEN_PROFILES: tuple[dict, ...] = (
+    {"index": 0, "label": "B30/B31 (240×320)", "size": SCREEN_SIZE_240X320, "models": ("B30", "B31")},
+    {"index": 1, "label": "B32/B33 (320×480)", "size": SCREEN_SIZE_320X480, "models": ("B32", "B33")},
+)
+DEVICE_MODEL_CAPABILITIES: dict[str, dict] = {
+    "B30": {"model": "B30", "screen_index": 0, "size": SCREEN_SIZE_240X320, "has_buzzer": True},
+    "B31": {"model": "B31", "screen_index": 0, "size": SCREEN_SIZE_240X320, "has_buzzer": False},
+    "B32": {"model": "B32", "screen_index": 1, "size": SCREEN_SIZE_320X480, "has_buzzer": True},
+    "B33": {"model": "B33", "screen_index": 1, "size": SCREEN_SIZE_320X480, "has_buzzer": False},
+}
+_WXH_RE = re.compile(r"^\s*(\d+)\s*[x×]\s*(\d+)\s*$", re.IGNORECASE)
+
+
+def get_device_capabilities(device_id_or_model: Optional[str]) -> Optional[dict]:
+    """Return canonical screen profile and buzzer capability for a device ID or model code."""
+    model = extract_model_code(device_id_or_model or "")
+    if not model:
+        return None
+    caps = DEVICE_MODEL_CAPABILITIES.get(model)
+    return dict(caps) if caps else None
+
+
+def resolve_screen_dimensions(
+    size_spec: Optional[str] = None,
+    fallback_index: int = 0,
+    cap_bounds: Optional[tuple[int, int]] = None,
+) -> tuple[int, int]:
+    """Resolve target pixel dimensions from WxH strings, screen profile labels, or model codes."""
+    text = (size_spec or "").strip()
+    if text:
+        m = _WXH_RE.match(text)
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+            if cap_bounds:
+                min_dim, max_dim = cap_bounds
+                if w < min_dim or h < min_dim or w > max_dim or h > max_dim:
+                    return SCREEN_SIZE_320X480 if fallback_index == 1 else SCREEN_SIZE_240X320
+            return (w, h)
+
+        normalized = text.upper().replace("×", "X")
+        if "320X480" in normalized or "3.5" in normalized:
+            return SCREEN_SIZE_320X480
+        if "240X320" in normalized or "2.8" in normalized:
+            return SCREEN_SIZE_240X320
+        caps = get_device_capabilities(normalized)
+        if caps:
+            return caps["size"]
+
+    return SCREEN_SIZE_320X480 if fallback_index == 1 else SCREEN_SIZE_240X320
+
+
+def compress_jpeg_for_device(
+    raw_data: bytes,
+    width: int,
+    height: int,
+    *,
+    max_bytes: int = 30 * 1024,
+    require_jpeg: bool = False,
+    max_input_dim: Optional[int] = None,
+) -> bytes:
+    """Validate, EXIF-orient, resize, and baseline-JPEG-compress an image for UART upload."""
+    if not raw_data:
+        raise ValueError("Empty image file.")
+
+    from PIL import Image, ImageOps
+
+    img = Image.open(io.BytesIO(raw_data))
+    if require_jpeg and img.format != "JPEG":
+        raise ValueError("Invalid JPEG content.")
+    if max_input_dim and (img.width > max_input_dim or img.height > max_input_dim):
+        raise ValueError(f"Image resolution exceeds {max_input_dim}x{max_input_dim} limit.")
+
+    img = ImageOps.exif_transpose(img)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    img = img.resize((width, height), Image.Resampling.LANCZOS)
+
+    quality, jpeg_data = 95, b""
+    while quality > 5:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, optimize=False)
+        jpeg_data = buf.getvalue()
+        if len(jpeg_data) <= max_bytes:
+            return jpeg_data
+        quality -= 5
+
+    raise ValueError("Image complexity exceeds maximum 30KB transmission limit.")
 
 # Image upload constants
 IMAGE_START_COMMAND = "START_RTIMAGE"
@@ -53,6 +158,11 @@ ALLOWED_SERIAL_VERBS = SAFE_TRANSACTION_VERBS | RESTRICTED_ADMIN_VERBS
 _CONTROL_CHARS = re.compile(r"[\r\n\x00-\x1f\x7f]")
 
 
+_BLE_PIN_ERROR_WORDS = ("ERROR", "FAIL", "WRONG", "INVALID")
+MAX_FRAME_LENGTH = 4096
+MAX_FRAME_FIELDS = 8
+
+
 def validate_serial_frame(command: str, allow_admin: bool = True) -> str:
     """
     Validate command frame before sending over UART.
@@ -78,7 +188,11 @@ def validate_serial_frame(command: str, allow_admin: bool = True) -> str:
     if not allow_admin and verb in RESTRICTED_ADMIN_VERBS:
         raise ValueError(f"Verb '{verb}' requires dedicated administrative authorization")
 
-    # Enforce field length boundaries
+    # Enforce frame and field length boundaries (bounds UART lock hold time at 115200 baud)
+    if len(clean_cmd) > MAX_FRAME_LENGTH:
+        raise ValueError(f"Command exceeds maximum frame length ({MAX_FRAME_LENGTH})")
+    if len(parts) - 1 > MAX_FRAME_FIELDS:
+        raise ValueError(f"Command exceeds maximum field count ({MAX_FRAME_FIELDS})")
     for idx, field in enumerate(parts[1:], start=1):
         if len(field) > 1024:
             raise ValueError(f"Field {idx} exceeds maximum allowed length (1024)")
@@ -117,6 +231,15 @@ class DeviceManager:
         return self._device_id
 
     @property
+    def model(self) -> Optional[str]:
+        return extract_model_code(self._device_id) if self._device_id else None
+
+    @property
+    def capabilities(self) -> Optional[dict]:
+        """Hardware screen-size group and buzzer profile for the connected device."""
+        return get_device_capabilities(self._device_id)
+
+    @property
     def firmware_id(self) -> Optional[str]:
         return self._firmware_id
 
@@ -150,20 +273,24 @@ class DeviceManager:
         """Start a background thread that polls for the device if disconnected."""
         def _poll():
             while True:
-                if self._auto_connect and time.time() > self._auto_connect_suspend_until:
-                    if not self.connected:
-                        port = self.auto_detect()
-                        if port:
-                            self.connect(port)
-                    else:
-                        # Check if the currently connected port is physically still attached
-                        active_ports = [p.device for p in serial.tools.list_ports.comports()]
-                        if self.port not in active_ports:
-                            logger.warning(f"Device physically unplugged: {self.port}")
-                            self.disconnect()
+                try:
+                    if self._auto_connect and time.time() > self._auto_connect_suspend_until:
+                        if not self.connected:
+                            port = self.auto_detect()
+                            if port and not self.connected:
+                                self.connect(port)
+                        else:
+                            # Check if the currently connected port is physically still attached
+                            active_ports = [p.device for p in serial.tools.list_ports.comports()]
+                            if self.port not in active_ports:
+                                logger.warning(f"Device physically unplugged: {self.port}")
+                                self.disconnect()
+                except Exception:
+                    # A driver or enumeration error must never end auto-connect for the session.
+                    logger.exception("Auto-connect poll failed; retrying")
                 time.sleep(3)
-                
-        t = threading.Thread(target=_poll, daemon=True)
+
+        t = threading.Thread(target=_poll, daemon=True, name="auto-connect")
         t.start()
 
     # ── Connection ──────────────────────────────────────────────────────
@@ -244,11 +371,10 @@ class DeviceManager:
             ser.write((DEVICE_ID_COMMAND + "\n").encode("utf-8"))
             ser.flush()
 
-            response = ser.readline().decode("utf-8", errors="ignore").strip()
+            device_id, response = self._read_device_id_from_serial(ser)
             # Use ASCII arrows to avoid mojibake in some Windows consoles/log viewers.
             logger.info(f"  <- {response!r}")
 
-            device_id = self._extract_device_id(response)
             if device_id:
                 ser.close()
                 return device
@@ -264,7 +390,30 @@ class DeviceManager:
         m = DEVICE_ID_PATTERN.search(response)
         if not m:
             return None
-        return m.group(0).upper().replace("_", "")
+        return re.sub(r"[\s_-]+", "", m.group(0).upper())
+
+    def _read_device_id_from_serial(self, ser) -> tuple[Optional[str], str]:
+        """Read DEVICE_ID response, draining any buffered leading lines safely."""
+        response = ser.readline().decode("utf-8", errors="ignore").strip()
+        device_id = self._extract_device_id(response)
+        if device_id:
+            return device_id, response
+
+        attempts = 0
+        while attempts < 3:
+            waiting = getattr(ser, "in_waiting", 0)
+            if not isinstance(waiting, int) or waiting <= 0:
+                break
+            attempts += 1
+            next_line = ser.readline().decode("utf-8", errors="ignore").strip()
+            if not next_line:
+                continue
+            response = next_line
+            device_id = self._extract_device_id(next_line)
+            if device_id:
+                return device_id, response
+
+        return None, response
 
     def _query_device_id(self) -> Optional[str]:
         """
@@ -277,8 +426,8 @@ class DeviceManager:
             self._serial.reset_input_buffer()
             self._serial.write((DEVICE_ID_COMMAND + "\n").encode("utf-8"))
             self._serial.flush()
-            response = self._serial.readline().decode("utf-8", errors="ignore").strip()
-            return self._extract_device_id(response)
+            device_id, _ = self._read_device_id_from_serial(self._serial)
+            return device_id
         except Exception:
             return None
 
@@ -305,7 +454,6 @@ class DeviceManager:
             if "-" in fw:
                 fw = fw.split("-", 1)[0]
             # Validate SemVer format (e.g. X.Y.Z)
-            import re
             if not re.match(r"^\d+\.\d+\.\d+$", fw):
                 logger.warning(f"Invalid firmware ID format received: {fw!r}")
                 return None
@@ -316,37 +464,26 @@ class DeviceManager:
             logger.debug(f"Firmware ID query failed: {exc}")
             return None
 
-    def query_firmware_id(self) -> dict:
-        """
-        Public method to re-query the firmware ID on-demand.
-        Returns {"success": bool, "firmware_id": str | None, "error": str | None}.
-        """
-        with self._lock:
-            if not self._connected or not self._serial or not self._serial.is_open:
-                return {"success": False, "firmware_id": None, "error": "Device not connected."}
-            try:
-                self._firmware_id = self._query_firmware_id()
-                return {"success": True, "firmware_id": self._firmware_id, "error": None}
-            except Exception as exc:
-                return {"success": False, "firmware_id": None, "error": str(exc)}
-
     def connect(self, port: Optional[str] = None) -> dict:
         """
         Connect to the device.  If *port* is None, auto-detect is used.
         Returns {"success": bool, "port": str | None, "error": str | None}.
         """
+        if port is None:
+            if self.connected:
+                return {"success": True, "port": self._port, "device_id": self._device_id, "error": None}
+            # Probe without holding the command lock: probing takes ~2 s per port.
+            port = self.auto_detect()
+            if port is None:
+                return {
+                    "success": False,
+                    "port": None,
+                    "error": "No matching display device found on any COM port.",
+                }
+
         with self._lock:
             if self._connected:
                 return {"success": True, "port": self._port, "device_id": self._device_id, "error": None}
-
-            if port is None:
-                port = self.auto_detect()
-                if port is None:
-                    return {
-                        "success": False,
-                        "port": None,
-                        "error": "No matching display device found on any COM port.",
-                    }
 
             try:
                 self._serial = serial.Serial(
@@ -368,25 +505,35 @@ class DeviceManager:
                     name="firmware-update-check",
                 ).start()
                 return {"success": True, "port": port, "device_id": self._device_id, "firmware_id": self._firmware_id, "error": None}
-            except serial.SerialException as exc:
+            except (serial.SerialException, OSError) as exc:
+                self._teardown_locked(f"connect to {port} failed: {exc}")
                 return {"success": False, "port": port, "device_id": None, "error": str(exc)}
+
+    def _teardown_locked(self, reason: str) -> None:
+        """Close the port and clear all connection state. Caller must hold ``_lock``."""
+        if self._serial is not None:
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+        was_connected = self._connected
+        self._serial = None
+        self._port = None
+        self._device_id = None
+        self._firmware_id = None
+        self._firmware_update_info = None
+        self._connected = False
+        logger.info("Disconnected (%s)", reason)
+        if was_connected:
+            self._notify_status()
 
     def disconnect(self) -> dict:
         """Disconnect from the device."""
         with self._lock:
-            if self._serial and self._serial.is_open:
-                try:
-                    self._serial.close()
-                except Exception:
-                    pass
-            self._serial = None
-            self._port = None
-            self._device_id = None
-            self._firmware_id = None
-            self._firmware_update_info = None
-            self._connected = False
-            logger.info("Disconnected")
-            self._notify_status()
+            was_connected = self._connected
+            self._teardown_locked("requested")
+            if not was_connected:
+                self._notify_status()
             return {"success": True}
 
     def _background_firmware_check(self):
@@ -406,7 +553,11 @@ class DeviceManager:
 
         logger.info(f"Checking firmware update for {device_id} (installed: {firmware_id})")
         result = check_update_available(device_id, firmware_id, port)
-        self._firmware_update_info = result
+        with self._lock:
+            if not (self._connected and self._port == port and self._device_id == device_id):
+                logger.debug("Discarding firmware check result for %s: device changed", device_id)
+                return
+            self._firmware_update_info = result
 
         if result.get("update_available"):
             logger.info(
@@ -467,11 +618,15 @@ class DeviceManager:
                 self._serial.reset_input_buffer()
                 self._serial.write((valid_cmd + "\n").encode("utf-8"))
                 self._serial.flush()
-                logger.info(f"Sent: {valid_cmd}")
-                
+                # Payment frames carry amounts, merchant names and QR payloads: the log keeps
+                # only the verb at INFO; full frames are DEBUG-only.
+                logger.info("Sent: %s (%d chars)", _frame_verb(valid_cmd), len(valid_cmd))
+                logger.debug("Sent frame: %r", valid_cmd)
+
                 # Read response line
                 response = self._serial.readline().decode("utf-8", errors="ignore").strip()
-                logger.info(f"  <- {response!r}")
+                logger.info("  <- %s", _frame_verb(response) or "(no reply)")
+                logger.debug("  <- frame: %r", response)
                 
                 # Check for expected ACK
                 expected_ack = self._get_expected_ack(command)
@@ -488,10 +643,9 @@ class DeviceManager:
                     # For query commands returning variable state, return the response line itself
                     return {"success": True, "response": response, "error": None}
                     
-            except (serial.SerialException, OSError, Exception) as exc:
+            except Exception as exc:
                 logger.error(f"Send error: {exc}")
-                self._connected = False
-                self._notify_status()
+                self._teardown_locked(f"I/O error: {exc}")
                 return {"success": False, "response": None, "error": str(exc)}
 
     # ── Convenience command helpers ─────────────────────────────────────
@@ -543,9 +697,6 @@ class DeviceManager:
         """Query LCD backlight brightness level from the device."""
         return self.send_command("GET_BRIGHTNESS")
 
-    def set_screentime(self, value: int):
-        return self.send_command(f"SCREENTIME**{value}")
-
     # ── Timeout & Buzzer ────────────────────────────────────────────────
 
     def set_timeout(self, qr_ms: int = 300000, pf_ms: int = 20000):
@@ -570,13 +721,21 @@ class DeviceManager:
         """Query whether the user has changed the default BLE PIN. Returns TRUE or FALSE."""
         return self.send_command("IS_BLE_PIN_CHANGED")
 
+    @staticmethod
+    def _ble_pin_outcome(res: dict) -> dict:
+        """PIN verbs have no fixed ACK; treat an error word in the reply as failure."""
+        reply = (res.get("response") or "").upper()
+        if res.get("success") and any(word in reply for word in _BLE_PIN_ERROR_WORDS):
+            return {**res, "success": False, "error": res.get("response")}
+        return res
+
     def change_ble_pin(self, old_pin: str, new_pin: str):
         """Change the BLE PIN after verifying the current active PIN. Device reboots on success."""
-        return self.send_command(f"BLE_CHG_PIN**{old_pin}**{new_pin}")
+        return self._ble_pin_outcome(self.send_command(f"BLE_CHG_PIN**{old_pin}**{new_pin}"))
 
     def reset_ble_pin(self):
         """Reset the BLE PIN to the default MAC-derived PIN. Device reboots on success."""
-        return self.send_command("BLE_RESET_PIN")
+        return self._ble_pin_outcome(self.send_command("BLE_RESET_PIN"))
 
     # ── Idle mode commands ──────────────────────────────────────────────
 
@@ -678,13 +837,13 @@ class DeviceManager:
                         "error": f"Unexpected ack: {ack!r}",
                     }
 
-            except (serial.SerialException, OSError, Exception) as exc:
+            except Exception as exc:
                 logger.error(f"Image upload error: {exc}")
-                self._connected = False
-                self._notify_status()
+                self._teardown_locked(f"I/O error: {exc}")
                 return {"success": False, "error": str(exc)}
             finally:
-                ser.timeout = orig_timeout
+                if self._serial is ser:
+                    _restore_timeout(ser, orig_timeout)
 
     def upload_image(self, jpeg_data: bytes) -> dict:
         """Upload a JPEG image for real-time display (START_RTIMAGE)."""
@@ -799,7 +958,9 @@ class DeviceManager:
 
             except Exception as exc:
                 logger.error(f"Wallpaper upload error: {exc}")
+                self._teardown_locked(f"I/O error: {exc}")
                 return {"success": False, "error": str(exc)}
             finally:
-                ser.timeout = orig_timeout
+                if self._serial is ser:
+                    _restore_timeout(ser, orig_timeout)
 

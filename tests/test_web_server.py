@@ -202,6 +202,30 @@ class TestWebServerRoutes(unittest.TestCase):
         res = self.client.get("/api/status", headers=ext_headers)
         self.assertEqual(res.status_code, 200)
 
+        # Chrome Private Network Access preflight on allowed origin returns PNA header
+        res_pna = self.client.options(
+            "/api/command",
+            headers={
+                "Origin": good_origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        self.assertEqual(res_pna.status_code, 200)
+        self.assertEqual(res_pna.headers.get("Access-Control-Allow-Private-Network"), "true")
+
+        # Disallowed origin must not receive PNA header
+        res_pna_bad = self.client.options(
+            "/api/command",
+            headers={
+                "Origin": "https://malicious-website.com",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        self.assertEqual(res_pna_bad.status_code, 403)
+        self.assertIsNone(res_pna_bad.headers.get("Access-Control-Allow-Private-Network"))
+
     def test_cors_allow_all_mode(self):
         with patch.object(Config, "cors_mode", new_callable=lambda: "allow_all"):
             any_origin = "https://custom-merchant-erp.org"
@@ -292,6 +316,106 @@ class TestWebServerRoutes(unittest.TestCase):
         reset_rate_limits()
         res = self.client.get("/api/status", headers=self.headers)
         self.assertEqual(res.status_code, 200)
+
+    def test_rate_limit_is_partitioned_by_origin(self):
+        """A hostile allowed origin locks out only itself, never the native POS caller."""
+        reset_rate_limits()
+        hostile = {"Origin": "https://nagarik.gibl.com.np"}
+        for i in range(11):
+            self.client.get("/api/status", headers={**hostile, "X-API-Key": f"bad_{i}"})
+        res = self.client.get("/api/status", headers={**hostile, **self.headers})
+        self.assertEqual(res.status_code, 429)
+
+        # Origin-less native integration is unaffected.
+        res = self.client.get("/api/status", headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+
+    def test_non_loopback_host_is_rejected(self):
+        """DNS rebinding: a page reaching 127.0.0.1 under its own hostname is refused."""
+        res = self.client.get("/api/status", headers={**self.headers, "Host": "attacker.example:9121"})
+        self.assertEqual(res.status_code, 421)
+        for host in ("127.0.0.1:9121", "localhost:9121", "localhost"):
+            with self.subTest(host=host):
+                res = self.client.get("/api/status", headers={**self.headers, "Host": host})
+                self.assertEqual(res.status_code, 200)
+
+    def test_dashboard_origin_is_allowed_in_allowlist_mode(self):
+        """The dashboard served by this server may call its own API (POST carries Origin)."""
+        res = self.client.get("/api/status", headers={**self.headers, "Origin": "http://127.0.0.1:9121"})
+        self.assertEqual(res.status_code, 200)
+        res = self.client.get("/api/status", headers={**self.headers, "Origin": "http://127.0.0.1:8080"})
+        self.assertEqual(res.status_code, 403)
+
+    def test_failed_auth_tracking_is_bounded(self):
+        """Rotating Origin values cannot grow the throttle tables without limit."""
+        import web_server
+        reset_rate_limits()
+        with patch.object(web_server, "MAX_TRACKED_CLIENTS", 16):
+            for i in range(64):
+                web_server._record_failed_auth(web_server._rate_limit_key("127.0.0.1", f"x-{i}" * 100))
+            self.assertLessEqual(len(web_server._FAILED_AUTH_LOG), 16)
+        key = web_server._rate_limit_key("127.0.0.1", "o" * 10_000)
+        self.assertLessEqual(len(key), len("127.0.0.1|") + web_server.MAX_ORIGIN_KEY_CHARS)
+
+    def test_key_rotation_revokes_socketio_sessions(self):
+        """A Socket.IO session opened with the old key is dropped when the key changes."""
+        from web_server import socketio
+        client = socketio.test_client(app, auth={"token": self.api_key})
+        self.assertTrue(client.is_connected())
+        original = config._api_key_cache
+        try:
+            config._api_key_cache = "rotated-" + "k" * 40
+            config._notify_api_key_changed()
+            self.assertFalse(client.is_connected())
+        finally:
+            config._api_key_cache = original
+            if client.is_connected():
+                client.disconnect()
+
+    @patch("web_server.device")
+    def test_idle_mode_rejects_malformed_values(self, mock_device):
+        cases = [
+            {"mode": "SINGLE", "image_name": "IMG9"},
+            {"mode": "CYCLE", "time1": "abc"},
+            {"mode": "CYCLE", "time1": True},
+            {"mode": "SLEEP", "inactivity_ms": 5},
+            {"mode": "SLEEP_WAKE", "wake_ms": 10**12},
+            {"mode": "BOGUS"},
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                res = self.client.post("/api/idle-mode", json=body, headers=self.headers)
+                self.assertEqual(res.status_code, 400)
+        mock_device.set_idle_single.assert_not_called()
+        mock_device.set_idle_cycle.assert_not_called()
+
+    @patch("web_server.device")
+    def test_idle_mode_accepts_valid_cycle(self, mock_device):
+        mock_device.set_idle_cycle.return_value = {"success": True, "response": "OK", "error": None}
+        res = self.client.post(
+            "/api/idle-mode",
+            json={"mode": "CYCLE", "img1": "img2", "time1": "5000", "img2": "IMG1", "time2": 7000},
+            headers=self.headers,
+        )
+        self.assertEqual(res.status_code, 200)
+        mock_device.set_idle_cycle.assert_called_once_with("IMG2", 5000, "IMG1", 7000)
+
+    @patch("web_server.device")
+    def test_ble_requires_json_boolean(self, mock_device):
+        res = self.client.post("/api/ble", json={"enabled": "false"}, headers=self.headers)
+        self.assertEqual(res.status_code, 400)
+        mock_device.set_ble.assert_not_called()
+
+    def test_image_errors_do_not_echo_exception_text(self):
+        import io
+        res = self.client.post(
+            "/api/upload-image",
+            data={"image": (io.BytesIO(b"not-a-jpeg"), "x.jpg")},
+            headers=self.headers,
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.get_json()["error"], "Invalid image format or processing failed.")
 
 
 if __name__ == "__main__":
