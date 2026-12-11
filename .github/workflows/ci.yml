@@ -1,4 +1,4 @@
-name: CI
+name: Connector Tests
 
 on:
   # Branches are tested through their pull request; pushes are built only on main.

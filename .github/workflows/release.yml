@@ -1,4 +1,4 @@
-name: Release
+name: Connector Release
 
 # One pipeline for all platforms. A tag push builds Windows, Linux and macOS, then a single
 # publish job creates the GitHub Release as a draft, uploads OTA archives and installers
