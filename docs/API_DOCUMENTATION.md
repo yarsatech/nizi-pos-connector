@@ -12,25 +12,8 @@ Every REST and WebSocket request to `http://127.0.0.1:9121` requires authenticat
 
 ### API Key Options
 
-1. **Default Dynamic Key (Cryptographically Unique):**
-   - On initial launch, the Desktop Connector automatically generates a cryptographically random 256-bit key.
-   - The key is encrypted at rest using OS-level protection (Windows DPAPI / POSIX 0600).
-   - Can be copied directly from the Desktop App Settings by clicking **"Copy Key"**.
-
-2. **Standardized Merchant Integration Key (Multi-Terminal & Fleet Deployment):**
-   - In multi-lane retail setups (e.g. supermarkets, multi-counter restaurants, or multi-branch stores), generating and configuring a different random dynamic token *per device/workstation* creates severe operational maintenance overhead when integrating POS billing systems.
-   - Setting a verified custom key allows store administrators to configure a uniform, secure integration key across all checkout lanes and POS terminals without having to extract and manage distinct per-device tokens manually.
-   - In the Desktop App, open **Settings** and click **"Set Custom Key"**.
-   - **Key Validation Standards:** Must be between 16 and 128 characters and passes algorithmic mathematical validation:
-     - **Shannon Entropy Analysis:** Enforces minimum information density ($\ge 2.2$ bits/symbol and $\ge 20.0$ bits total entropy) to mathematically reject low-entropy inputs.
-     - **ASCII Delta Arithmetic:** Strict rejection of ascending/descending character runs (e.g. `1234`, `abcd`, `4321`) via first-order difference analysis ($\Delta_i \in \{+1, -1\}$).
-     - **Periodicity Decomposition:** Mathematically detects and rejects repeating cyclical chunks (e.g. `a1a1a1a1`, `term1term1`).
-     - **Character Diversity:** Enforces combined character classes (letters with numbers/symbols).
-   - Setting a custom key is gated behind a confirmation prompt to ensure awareness that existing clients must be updated.
-   - The connector encrypts and persists this key, immediately accepting it across all endpoints without requiring cloud dependencies.
-
-> [!NOTE]
-> For complete VAPT threat modeling, OWASP ASVS alignment, and ISO/IEC 27001 / ISO/IEC 25010 control mapping, refer to the [ISO Compliance & VAPT Security Guide](./ISO_COMPLIANCE_AND_VAPT.md).
+1. **Generated key (default):** on first launch the app generates a random 256-bit key, stored encrypted (Windows DPAPI; POSIX file mode `0600`). Copy it from **Settings → Copy Key**.
+2. **Custom key:** for several checkout lanes sharing one integration key, use **Settings → Set Custom Key**. A custom key must be 16 to 128 characters, mix letters with digits or symbols, and must not be a sequence (`1234`, `abcd`) or a repeated pattern (`a1a1a1a1`). Clients using the previous key must be updated.
 
 ---
 
@@ -87,14 +70,10 @@ Safely closes the serial connection.
 **`POST /api/command`**  
 Dispatches an authenticated, allowlisted operational command frame to the connected serial display device (e.g. displaying dynamic QR codes, payment status screens, text, or device wake/idle states).
 
-> [!NOTE]
-> **VAPT & Protocol Validation Standards (ISO 27001 A.14.1.2 / OWASP ASVS V5):**  
-> While the diagnostic dashboard user interface has deprecated and removed the interactive free-form raw command box, this authenticated API endpoint remains the standard, fully backward-compatible integration channel for POS, billing, and browser extension integrations.  
-> Before any frame is written to the UART bus, the input is strictly validated by `validate_serial_frame(command, allow_admin=False)`:
-> 1. **Control Character Sanitization:** Injections of linebreaks (`\r`, `\n`), null bytes (`\x00`), or control characters (`\x00-\x1f`, `\x7f`) are rejected immediately with `HTTP 400 Bad Request` (`Command contains illegal control characters`).
-> 2. **Verb Allowlisting:** Only safe operational transaction verbs (`QR`, `WAIT`, `PASS`, `FAIL`, `INFO`, `TEXT`, `WARN`, `IDLE`, `WAKE`, `VOLUME`, `BRIGHTNESS`, `SCREENTIME`, `TIMEOUT`, `ACTIVATE_BUZZER`) are permitted. Unrecognized verbs (e.g. audit probe `ZZZTEST`) are rejected with `HTTP 400 Bad Request` (`Verb '...' is not permitted`).
-> 3. **Administrative Protection:** Administrative maintenance verbs (`RESET`, `FORMAT`, `BLE_CHG_PIN`, `BLE_RESET_PIN`, `START_RTIMAGE`) are rejected over network API requests with `HTTP 400 Bad Request` (`Verb requires dedicated administrative authorization`).
-> 4. **Token Length Boundaries:** Parameter tokens cannot exceed 1024 characters per delimiter segment.
+Commands are validated before they reach the device:
+
+- Control characters (line breaks, null bytes) are rejected with `400`.
+- Only display and status verbs are accepted: `QR`, `WAIT`, `PASS`, `FAIL`, `INFO`, `TEXT`, `WARN`, the `IDLE` variants, `WAKE`, `VOLUME`, `BRIGHTNESS`, `SCREENTIME`, `TIMEOUT`, `ACTIVATE_BUZZER`, BLE on/off, and the read-only queries. Maintenance verbs (`RESET`, `FORMAT`, PIN changes, image uploads) are available only from the desktop app or their dedicated endpoints.
 
 **Headers:**
 ```http
@@ -122,7 +101,7 @@ Content-Type: application/json
   ```json
   {
     "success": false,
-    "error": "Verb 'ZZZTEST' is not permitted"
+    "error": "Verb 'XYZ' is not permitted"
   }
   ```
 - `401 Unauthorized`: Missing or invalid `X-API-Key`.
@@ -415,7 +394,7 @@ Socket.IO connections require a valid API token provided in the `auth` object du
 ```javascript
 const socket = io("http://127.0.0.1:9121", {
   auth: {
-    token: "your-fixed-secret-token"
+    token: "your-api-key"
   }
 });
 ```
@@ -476,117 +455,8 @@ Emitted after a command sent via `send_command` is processed.
 
 ---
 
-## Integration Architecture & Multi-Terminal Setup
+## Integration
 
-Depending on your architecture, network topology, and website security requirements, choose the integration method that fits best:
+A billing website or POS backend calls `http://127.0.0.1:9121` directly with the `X-API-Key` header. For multi-lane stores, set the same custom key on every checkout machine (**Settings → Set Custom Key**) so the billing system uses one key everywhere.
 
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                                INTEGRATION OPTIONS                                     │
-├────────────────────────────────────────────────────────────────────────────────────────┤
-│                                                                                        │
-│  [Method 1: Direct REST/WS with Custom Key]                                            │
-│  Billing Website (JS/Backend) ──── HTTP/WS (X-API-Key) ───► Desktop Connector (9121)   │
-│  * Merchant sets matching custom key in Desktop Settings via "Set Custom Key"          │
-│                                                                                        │
-│  [Method 3: Extension Provider Bridge (Zero-Key)]                                      │
-│  Billing Website ──── window.postMessage ───► Browser Extension ──── HTTP ───► Connector│
-│  * Zero keys hardcoded in website. Extension handles auth & localhost dispatch.        │
-│                                                                                        │
-└────────────────────────────────────────────────────────────────────────────────────────┘
-```
-
-### Method 1: Direct Integration with Custom Key (Implemented)
-
-For setups where your billing website or backend makes direct HTTP/WebSocket requests to `http://127.0.0.1:9121`:
-
-1. **Merchant UI Setup:**
-   - Open Nizi POS Desktop App > **Settings**.
-   - Click **"Set Custom Key"**.
-   - Input your custom merchant token or legacy API key (e.g., `nizipos-fixed-secret-token` or your merchant account ID) and click **Save Key**.
-   - The key is securely encrypted at rest using OS-level protection (Windows DPAPI / POSIX permissions).
-2. **Billing Request:**
-   - Add the header `X-API-Key: <your-custom-key>` to your HTTP/WebSocket calls.
-   - Any client with this key can command the local POS display without code modifications on existing legacy billing systems.
-
----
-
-### Method 3: Browser Extension Provider Bridge (Zero-Key Web Integration)
-
-> **Architectural Specification (Specification Only)**  
-> This method completely decouples web applications from local API keys and eliminates HTTPS-to-HTTP mixed content warnings in modern browsers.
-
-#### 1. How It Works
-Instead of having billing web apps store or hardcode API keys and make direct `fetch('http://127.0.0.1:9121/...')` calls, the **Nizi POS Browser Extension** acts as a client-side provider bridge:
-
-1. The billing webpage communicates with the extension via `window.postMessage` or the injected `window.niziPos` SDK object.
-2. The extension's background service holds the local API key securely in Chrome/Edge sync storage.
-3. The extension performs the localhost API requests and posts the result back to the page.
-
-#### 2. Web Application Integration Example
-
-Web developers do not include any secrets in their source code. Simply dispatch a DOM message or call the provider:
-
-```javascript
-// Example: Trigger dynamic payment QR code on customer display
-async function displayPaymentQR(amount, qrPayload) {
-  // Option A: Using window.postMessage bridge
-  window.postMessage({
-    target: "NIZI_POS_EXTENSION",
-    action: "SHOW_QR",
-    data: {
-      amount: amount,
-      qr_data: qrPayload,
-      note: "Invoice #1042"
-    }
-  }, "*");
-}
-
-// Listen for device responses / customer confirmation
-window.addEventListener("message", (event) => {
-  if (event.data?.source === "NIZI_POS_EXTENSION") {
-    const { action, status, payload } = event.data;
-    console.log(`[POS Event] Action: ${action}, Status: ${status}`, payload);
-    
-    if (status === "SUCCESS") {
-      console.log("QR successfully displayed on customer-facing terminal");
-    }
-  }
-});
-```
-
-#### 3. Standard Message Payload Schema
-
-**Request (Page to Extension):**
-```json
-{
-  "target": "NIZI_POS_EXTENSION",
-  "action": "SHOW_QR" | "PASS" | "FAIL" | "IDLE" | "STATUS",
-  "data": {
-    "amount": "450.00",
-    "qr_data": "000201010212...",
-    "note": "Payment Complete"
-  }
-}
-```
-
-**Response (Extension to Page):**
-```json
-{
-  "source": "NIZI_POS_EXTENSION",
-  "action": "SHOW_QR",
-  "status": "SUCCESS" | "ERROR",
-  "error": null,
-  "data": {
-    "device_connected": true,
-    "port": "COM3"
-  }
-}
-```
-
-#### 4. Key Benefits of Method 3
-- **Zero Secrets on the Web:** No API tokens exist in website JavaScript, GitHub repos, or browser network logs.
-- **Multi-Terminal Portability:** Central cloud billing software works identically on 100 different checkout counters; each cashier machine's browser extension communicates with its own local desktop connector automatically.
-- **No Mixed Content / CORS Restrictions:** Eliminates issues where secure HTTPS cloud POS platforms are blocked by browsers when calling insecure HTTP localhost (`http://127.0.0.1:9121`).
-- **Complete VAPT Compliance:** Eliminates NIZI-001 static token risks entirely.
-
+Supported payment websites need no integration: the Nizi POS Connector browser extension reads the QR and payment status from the page and forwards them to this API.

@@ -9,8 +9,6 @@ Nizi POS Connector is a cross-platform background service that allows web applic
 - **macOS**: Launch **`NiziPOSConnector.app`** (runs as a lightweight menu bar accessory).
 - **Linux**: Execute **`./NiziPOSConnector`** from your terminal or desktop launcher.
 
-The app uses a fixed secret token for secure API access.
-
 ### 2. System Tray / Menu Bar
 Look for the Nizi POS Connector icon in your system tray or macOS menu bar:
 - **Green Icon**: Device is connected and ready.
@@ -52,11 +50,9 @@ You can enter a specific serial port (e.g., `COM3` on Windows, `/dev/ttyUSB0` on
 
 ---
 
-## Automatic Updates (OTA)
+## Automatic Updates
 
-Nizi POS Connector includes built-in Over-The-Air (OTA) updater support:
-- **Update Checks**: Automatically checks GitHub releases for newer app versions and firmware updates.
-- **Multi-Platform Support**: Seamlessly downloads and applies updates across Windows, macOS, and Linux with native relaunching.
+The app checks for a newer release in the background and offers to install it. Each update is verified before it is installed; if an update is interrupted, the previous version is restored on the next run. Device firmware updates are offered the same way.
 
 ---
 
@@ -70,5 +66,7 @@ Nizi POS Connector runs a local web server on `http://127.0.0.1:9121`.
 ---
 
 ## Security
-- Nizi POS Connector is bound to **localhost only**. It cannot be accessed by external computers on your local network.
-- Every API request requires the valid **fixed API Key** provided to you in the `X-API-Key` header.
+
+- The service listens on `127.0.0.1` only; other computers on the network cannot reach it.
+- Every API request needs the installation's API key in the `X-API-Key` header. Copy it from **Settings → Copy Key**, or set your own with **Set Custom Key**.
+- In **Settings → Web Access & CORS Policy**, the **Allowlist** policy lets only the listed websites (and the browser extension) call the API from a browser.
