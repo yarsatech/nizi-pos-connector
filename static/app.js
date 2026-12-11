@@ -280,7 +280,7 @@ function previewImage(file) {
     reader.onload = (e) => {
         document.getElementById("imagePreview").innerHTML =
             `<img src="${e.target.result}" class="preview-img" style="max-height:120px;border-radius:8px;">
-             <div style="font-size:0.75rem;color:var(--text-muted);margin-top:4px;">${file.name} (${(file.size / 1024).toFixed(1)} KB)</div>`;
+             <div style="font-size:0.75rem;color:var(--text-muted);margin-top:4px;">${escapeHtml(file.name)} (${(file.size / 1024).toFixed(1)} KB)</div>`;
     };
     reader.readAsDataURL(file);
     document.getElementById("btnUploadImg").disabled = false;

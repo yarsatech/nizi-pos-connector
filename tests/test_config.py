@@ -35,6 +35,32 @@ class TestConfig(unittest.TestCase):
         cfg = Config()
         self.assertEqual(cfg.github_repo, "test_owner/test_repo")
 
+    def test_tracked_config_embeds_no_repository(self):
+        """Tracked config.json stays repository-neutral; releases stamp github_repo at build time."""
+        import json
+        meta = json.loads((Path(__file__).resolve().parent.parent / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["github_repo"], "")
+        self.assertEqual(meta["version"], "0.0.0")
+
+    def test_dynamic_github_repo_git_origin_fallback(self):
+        """From a source checkout with no overrides, the git origin remote is the OTA repository."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as td, \
+             patch("config.user_config_dir", return_value=td), \
+             patch.dict(os.environ, {}, clear=False), \
+             patch("config.embedded_github_repo", return_value=""), \
+             patch("ota.repository.git_origin_repo", return_value="alphaseneca/nizi-pos-connector") as origin:
+            os.environ.pop("NIZI_POS_CONNECTOR_GITHUB_REPO", None)
+            cfg = Config()
+            self.assertEqual(cfg.github_repo, "alphaseneca/nizi-pos-connector")
+            origin.assert_called_once()
+
+            # Frozen builds never consult git: the bundled config is authoritative.
+            origin.reset_mock()
+            with patch("sys.frozen", True, create=True):
+                self.assertEqual(cfg.github_repo, "")
+            origin.assert_not_called()
+
     def test_resolve_main_exe_path_platforms(self):
         import tempfile
         from ota.ota_updater import _resolve_main_exe_path
@@ -70,6 +96,32 @@ class TestConfig(unittest.TestCase):
                 self.assertEqual(Path(_resolve_main_exe_path(str(mac_dir))), mac_exe)
                 # When passing .app directly
                 self.assertEqual(Path(_resolve_main_exe_path(str(mac_dir / "NiziPOSConnector.app"))), mac_exe)
+
+    def test_dist_config_paths_macos_app_bundle(self):
+        import tempfile
+        import json
+        from config import _dist_config_paths, _load_dist_config_merged
+        from ota.github import load_repo_from_embedded_source
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_contents = Path(tmpdir) / "NiziPOSConnector.app" / "Contents"
+            macos_dir = app_contents / "MacOS"
+            resources_dir = app_contents / "Resources"
+            macos_dir.mkdir(parents=True)
+            resources_dir.mkdir(parents=True)
+            exe_path = macos_dir / "NiziPOSConnector"
+            exe_path.write_text("bin")
+            (resources_dir / "config.json").write_text(
+                json.dumps({"version": "2.2.0", "github_repo": "alphaseneca/nizi-pos-connector"}),
+                encoding="utf-8",
+            )
+
+            with patch("sys.frozen", True, create=True), patch("sys.executable", str(exe_path)):
+                paths = _dist_config_paths()
+                self.assertIn(resources_dir / "config.json", paths)
+                merged = _load_dist_config_merged()
+                self.assertEqual(merged["version"], "2.2.0")
+                self.assertEqual(load_repo_from_embedded_source(), "alphaseneca/nizi-pos-connector")
 
     def test_api_key_persistence_and_encryption(self):
         import tempfile
@@ -134,15 +186,15 @@ class TestConfig(unittest.TestCase):
                 # 2. Too short (< 16 chars, e.g. "12345", "pin123")
                 with self.assertRaises(ValueError) as ctx:
                     cfg.set_custom_api_key("12345")
-                self.assertIn("between 16 and 32", str(ctx.exception))
+                self.assertIn("between 16 and 128", str(ctx.exception))
 
                 with self.assertRaises(ValueError):
                     cfg.set_custom_api_key("pin123")
 
-                # 3. Too long (> 32 chars)
+                # 3. Too long (> 128 chars)
                 with self.assertRaises(ValueError) as ctx:
-                    cfg.set_custom_api_key("a" * 33)
-                self.assertIn("between 16 and 32", str(ctx.exception))
+                    cfg.set_custom_api_key("a" * 129)
+                self.assertIn("between 16 and 128", str(ctx.exception))
 
                 # 4. Purely digits (e.g. 16 digits)
                 with self.assertRaises(ValueError) as ctx:
@@ -175,6 +227,13 @@ class TestConfig(unittest.TestCase):
                 self.assertEqual(token2, "3a8f1b90d2e448b1a80c9e782fb5a11c")
                 self.assertEqual(cfg.api_key, "3a8f1b90d2e448b1a80c9e782fb5a11c")
                 self.assertTrue(cfg.is_custom_api_key)
+
+                # 9. 128-character migration key (maximum length) persists intact
+                import hashlib
+                migration_key = hashlib.sha512(b"nizi-pos-connector-migration").hexdigest()
+                self.assertEqual(len(migration_key), 128)
+                self.assertEqual(cfg.set_custom_api_key(migration_key), migration_key)
+                self.assertEqual(cfg.api_key, migration_key)
 
                 cfg.regenerate_api_key()
                 self.assertFalse(cfg.is_custom_api_key)

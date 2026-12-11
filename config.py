@@ -34,7 +34,6 @@ _DIST_DEFAULTS: dict = {
     "ota_http_user_agent": "Nizi-POS-Connector-OTA",
     "ota_temp_dir_name": "nizi_pos_connector_ota",
     "ota_staging_dir_prefix": "nizi_pos_connector_ota_staging_",
-    "install_backup_dir_prefix": "NiziPOSConnector_backup_",
     "cors_mode": "allowlist",
     "cors_allowed_origins": [],
 }
@@ -47,15 +46,23 @@ def _repo_root() -> Path:
 def _dist_config_paths() -> list[Path]:
     if getattr(sys, "frozen", False):
         base = Path(os.path.dirname(sys.executable))
-        # PyInstaller can materialize `datas` either as:
-        # - <base>/config.json (direct file), or
-        # - <base>/_internal/config.json/config.json (folder + file),
-        # so we check both.
-        return [
+        candidates: list[Path] = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            meipass_path = Path(meipass)
+            candidates.extend([
+                meipass_path / _DIST_CONFIG_FILENAME,
+                meipass_path / _DIST_CONFIG_FILENAME / _DIST_CONFIG_FILENAME,
+            ])
+        # macOS .app bundles place PyInstaller datas under Contents/Resources (and symlink into Contents/Frameworks)
+        candidates.extend([
             base / _DIST_CONFIG_FILENAME,
             base / "_internal" / _DIST_CONFIG_FILENAME,
             base / "_internal" / _DIST_CONFIG_FILENAME / _DIST_CONFIG_FILENAME,
-        ]
+            base.parent / "Resources" / _DIST_CONFIG_FILENAME,
+            base.parent / "Frameworks" / _DIST_CONFIG_FILENAME,
+        ])
+        return candidates
     return [_repo_root() / _DIST_CONFIG_FILENAME]
 
 
@@ -100,7 +107,6 @@ UPDATE_ERROR_CAPTION = UPDATE_WINDOW_TITLE
 OTA_HELPER_CAPTION = f"{APP_NAME} OTA Update"
 OTA_TEMP_DIR_NAME = _dist_str("ota_temp_dir_name")
 OTA_STAGING_DIR_PREFIX = _dist_str("ota_staging_dir_prefix")
-INSTALL_BACKUP_DIR_PREFIX = _dist_str("install_backup_dir_prefix")
 
 
 def embedded_github_repo() -> str:
@@ -119,11 +125,20 @@ class Config:
         """Load configuration from disk, creating defaults if missing."""
         if not self.config_dir.exists():
             self.config_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            # Holds the API key and the application log: owner-only.
+            try:
+                os.chmod(self.config_dir, 0o700)
+            except OSError as e:
+                logger.warning("Could not restrict permissions on %s: %s", self.config_dir, e)
 
         if self.config_file.exists():
             try:
                 with open(self.config_file, "r") as f:
-                    self._config = json.load(f)
+                    loaded = json.load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("config.json must contain a JSON object")
+                self._config = loaded
             except Exception as e:
                 logger.error(f"Failed to load config: {e}")
                 self._config = {}
@@ -153,16 +168,31 @@ class Config:
                 self._api_key_cache = None
         return self._api_key_cache
 
+    def add_api_key_listener(self, callback) -> None:
+        """Register ``callback()`` to run after the API key changes (used to revoke sessions)."""
+        listeners = self.__dict__.setdefault("_api_key_listeners", [])
+        if callback not in listeners:
+            listeners.append(callback)
+
+    def _notify_api_key_changed(self) -> None:
+        for callback in list(self.__dict__.get("_api_key_listeners", [])):
+            try:
+                callback()
+            except Exception:
+                logger.exception("API key change listener failed")
+
     def regenerate_api_key(self) -> str:
         """Regenerate and persist a new installation API key."""
         from security import regenerate_api_key
         self._api_key_cache = regenerate_api_key(self.config_dir)
+        self._notify_api_key_changed()
         return self._api_key_cache
 
     def set_custom_api_key(self, custom_key: str) -> str:
         """Set and persist a verified integration API key."""
         from security import save_custom_api_key
         self._api_key_cache = save_custom_api_key(self.config_dir, custom_key)
+        self._notify_api_key_changed()
         return self._api_key_cache
 
     @property
@@ -194,6 +224,20 @@ class Config:
         self.save()
 
     @property
+    def theme_mode(self) -> str:
+        """UI appearance preference: 'auto', 'light', or 'dark'."""
+        val = str(self._config.get("theme_mode") or "auto").strip().lower()
+        return val if val in ("auto", "light", "dark") else "auto"
+
+    def set_theme_mode(self, mode: str) -> None:
+        """Update and persist UI theme mode ('auto', 'light', or 'dark')."""
+        normalized = str(mode or "auto").strip().lower()
+        if normalized not in ("auto", "light", "dark"):
+            normalized = "auto"
+        self._config["theme_mode"] = normalized
+        self.save()
+
+    @property
     def is_windows(self) -> bool:
         return platform.system() == "Windows"
 
@@ -216,17 +260,25 @@ class Config:
     @property
     def github_repo(self) -> str:
         """
-        GitHub repo ``owner/name`` for OTA.
+        GitHub repository (``owner/name`` or URL) that publishes OTA releases.
 
-        1) ``NIZI_POS_CONNECTOR_GITHUB_REPO``
+        Resolution order:
+        1) ``NIZI_POS_CONNECTOR_GITHUB_REPO`` environment variable
         2) User ``config.json`` key ``github_repo``
-        3) ``github_repo`` in bundled/repo ``config.json`` (distribution metadata)
+        3) Bundled ``config.json`` key ``github_repo`` (stamped by the release build)
+        4) Source checkouts only: ``remote.origin.url`` of the git work tree, so fork
+           clones resolve their own repository without editing tracked files.
         """
-        return (
+        explicit = (
             os.environ.get("NIZI_POS_CONNECTOR_GITHUB_REPO")
             or self._config.get("github_repo")
             or embedded_github_repo()
         )
+        if explicit or getattr(sys, "frozen", False):
+            return str(explicit or "").strip()
+        from ota.repository import git_origin_repo
+
+        return git_origin_repo(_repo_root()) or ""
 
     @property
     def contact_url(self) -> str:

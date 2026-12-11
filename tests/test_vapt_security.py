@@ -42,6 +42,12 @@ from web_server import (
     socketio,
 )
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_EXTENSION_PRESENT = (_PROJECT_ROOT / "extension" / "core" / "content-core.js").is_file()
+_requires_extension = unittest.skipUnless(
+    _EXTENSION_PRESENT, "extension submodule not checked out"
+)
+
 
 class TestVAPTSecurity(unittest.TestCase):
 
@@ -312,12 +318,18 @@ class TestVAPTSecurity(unittest.TestCase):
         # 1. Reject short keys (< 16 chars)
         with self.assertRaises(ValueError) as ctx:
             validate_custom_api_key("ShortKey123")
-        self.assertIn("between 16 and 32", str(ctx.exception))
+        self.assertIn("between 16 and 128", str(ctx.exception))
 
-        # 2. Reject long keys (> 32 chars)
+        # 2. Reject long keys (> 128 chars)
         with self.assertRaises(ValueError) as ctx:
-            validate_custom_api_key("A" * 33)
-        self.assertIn("between 16 and 32", str(ctx.exception))
+            validate_custom_api_key("A" * 129)
+        self.assertIn("between 16 and 128", str(ctx.exception))
+
+        # 2b. Accept a high-entropy 128-character key (legacy integration migration)
+        import hashlib
+        legacy_len_key = hashlib.sha512(b"nizi-migration-1").hexdigest()
+        self.assertEqual(len(legacy_len_key), 128)
+        self.assertEqual(validate_custom_api_key(legacy_len_key), legacy_len_key)
 
         # 3. Reject pure letters (no diversity)
         with self.assertRaises(ValueError) as ctx:
@@ -395,6 +407,7 @@ class TestVAPTSecurity(unittest.TestCase):
 
     # ── 9. NIZI-009 Centralized Anti-Forgery State Machine & Session Binding ─────
 
+    @_requires_extension
     def test_nizi_009_core_anti_forgery_state_machine(self):
         """
         Verify that the centralized extension core (NiziPosCore in content-core.js) enforces:
@@ -410,7 +423,8 @@ class TestVAPTSecurity(unittest.TestCase):
         # 1. Centralized active session state machine tracking and terminal state locking
         self.assertIn("activeSession", core_js)
         self.assertIn("TERMINAL_PAID", core_js)
-        self.assertIn("TERMINAL_FAILED", core_js)
+        # FAIL is non-terminal (a verified PASS may follow a failed attempt); PASS stays terminal.
+        self.assertIn('activeSession.state = "FAILED"', core_js)
         self.assertIn("QR_ACTIVE", core_js)
         self.assertIn("SESSION_TTL_MS", core_js)
 
@@ -450,6 +464,7 @@ let document = {{
 }};
 let chrome = {{
   runtime: {{
+    id: 'nizi-test-extension',
     sendMessage: (msg) => {{
       if (msg.type === 'SEND_DATA') sentCommands.push(msg.data);
     }},
@@ -505,11 +520,39 @@ if (sentCommands.length !== 0) process.exit(108);
 Core.setPaymentStatus('paid', {{ transactionId: 'TEST_TXN_02', amount: '100.00' }});
 if (sentCommands.length !== 1 || !sentCommands[0].includes('PASS**Rs. 100.00')) process.exit(109);
 
+// 10. FAIL is non-terminal: a verified PASS after a failed attempt is still delivered
+sentCommands = [];
+Core.setPaymentData({{ qrMessage: '0002010102125403200530352462150511TEST_TXN_03', amount: '200.00' }});
+sentCommands = [];
+Core.setPaymentStatus('failed', {{ transactionId: 'TEST_TXN_03' }});
+Core.setPaymentStatus('paid', {{ transactionId: 'TEST_TXN_03', amount: '200.00' }});
+if (!sentCommands.some((c) => c.includes('PASS**Rs. 200.00'))) process.exit(110);
+
+// 11. Same QR re-delivered after PASS does not re-arm the session (no duplicate PASS)
+sentCommands = [];
+Core.setPaymentData({{ qrMessage: '0002010102125403200530352462150511TEST_TXN_03', amount: '200.00' }});
+Core.setPaymentStatus('paid', {{ transactionId: 'TEST_TXN_03', amount: '200.00' }});
+if (sentCommands.some((c) => c.startsWith('PASS'))) process.exit(111);
+
+// 12. Thousands separators are parsed as the full amount, not Rs 1
+sentCommands = [];
+Core.setPaymentData({{ qrMessage: '00020101021254071500.00530352462150511TEST_TXN_04', amount: '1,500.00' }});
+sentCommands = [];
+Core.setPaymentStatus('paid', {{ transactionId: 'TEST_TXN_04', amount: '1500' }});
+if (sentCommands.length !== 1 || !sentCommands[0].includes('PASS**Rs. 1500.00')) process.exit(112);
+
+// 13. Orphaned content script (extension reloaded) sends nothing
+sentCommands = [];
+chrome.runtime.id = undefined;
+Core.setPaymentData({{ qrMessage: '0002010102125403300530352462150511TEST_TXN_05', amount: '300.00' }});
+if (sentCommands.length !== 0) process.exit(113);
+
 process.exit(0);
 """
         proc = subprocess.run(["node", "-e", node_sim_script], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, f"Node simulation failed with code {proc.returncode}: {proc.stderr}")
 
+    @_requires_extension
     def test_nizi_009_all_site_adapters_exact_code_mapping_and_zero_fallbacks(self):
         """
         Verify that ALL site adapters (Fonepay, NepalPay, Revenue FCGO, Sutra FCGO, Sutrarajaswa FCGO) enforce:

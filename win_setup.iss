@@ -27,6 +27,8 @@ OutputBaseFilename=NiziPOSConnector-Installer-{#AppVer}-{#AppArch}
 SetupIconFile=assets\setup-icon.ico
 UninstallDisplayIcon={app}\NiziPOSConnector.exe
 DisableProgramGroupPage=yes
+; Install path is fixed: [InstallDelete] {app}\* must never target an operator-chosen folder.
+DisableDirPage=yes
 Compression=lzma
 SolidCompression=yes
 PrivilegesRequired=admin
@@ -36,12 +38,15 @@ CloseApplications=yes
 [Dirs]
 Name: "{app}"; Permissions: users-readexec
 
+; Upgrades purge stale binaries in {app} only. Per-user state in {localappdata}
+; (config.json, api_key.protected) survives upgrades and is removed only on uninstall.
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\*"
 
 [Files]
 Source: "dist\NiziPOSConnector\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion; Permissions: users-readexec
 Source: "dist\NiziPOSConnector\ota-updater.exe"; DestDir: "{app}"; Flags: ignoreversion; Permissions: users-readexec
+Source: "uninstall_windows.ps1"; DestDir: "{app}"; Flags: ignoreversion; Permissions: users-readexec
 
 [Icons]
 Name: "{group}\Nizi POS Connector"; Filename: "{app}\NiziPOSConnector.exe"; WorkingDir: "{app}"

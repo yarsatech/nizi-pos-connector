@@ -9,7 +9,7 @@
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" />
     <link rel="stylesheet" href="/api/theme.css">
     <link rel="stylesheet" href="/static/style.css">
-    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+    <script src="/static/vendor/socket.io.min.js"></script>
 </head>
 
 <body>
@@ -20,12 +20,9 @@
         <header class="app-header">
             <div class="logo">
                 <div class="logo-icon">
-                    <img class="logo-img" src="/assets/icon.ico" alt="Nizi POS logo">
+                    <img class="logo-img" src="/assets/icon.ico" alt="Nizi POS Connector logo">
                 </div>
-                <div>
-                    <h1>Nizi POS Connector</h1>
-                    <div class="subtitle">Device control dashboard</div>
-                </div>
+                <h1>Nizi POS Connector</h1>
             </div>
             <div class="status-badge" id="statusBadge">
                 <span class="dot"></span>
@@ -41,15 +38,15 @@
             <div class="card" id="connectionCard">
                 <div class="card-title"><span class="icon material-symbols-outlined">cable</span> Connection</div>
                 <div class="form-group">
-                    <label for="comPort">COM Port (leave blank for auto-detect)</label>
-                    <input type="text" id="comPort" class="form-control" placeholder="e.g. COM3 or leave empty">
+                    <label for="comPort">Serial Port</label>
+                    <input type="text" id="comPort" class="form-control" placeholder="Auto-detect or enter port">
                 </div>
                 <div class="connection-actions">
-                    <button class="btn btn-success btn-sm" id="btnConnect" onclick="connectDevice()">
-                        <span class="material-symbols-outlined btn-icon">power</span> Connect
+                    <button class="btn btn-primary btn-sm" id="btnConnect" onclick="connectDevice()">
+                        <span class="material-symbols-outlined btn-icon">link</span> Connect
                     </button>
-                    <button class="btn btn-danger btn-sm" id="btnDisconnect" onclick="disconnectDevice()">
-                        <span class="material-symbols-outlined btn-icon">power_off</span> Disconnect
+                    <button class="btn btn-outline btn-sm" id="btnDisconnect" onclick="disconnectDevice()">
+                        <span class="material-symbols-outlined btn-icon">link_off</span> Disconnect
                     </button>
                 </div>
             </div>
@@ -63,13 +60,6 @@
                     </button>
                     <button class="btn btn-outline btn-sm" onclick="sendCmd('WAKE')">
                         <span class="material-symbols-outlined btn-icon">light_mode</span> WAKE
-                    </button>
-                    <button class="btn btn-warning btn-sm" onclick="sendCmd('RESET')">
-                        <span class="material-symbols-outlined btn-icon">restart_alt</span> RESTART
-                    </button>
-                    <button class="btn btn-danger btn-sm"
-                        onclick="if(confirm('Format internal flash?')) sendCmd('FORMAT')">
-                        <span class="material-symbols-outlined btn-icon">delete_forever</span> FORMAT
                     </button>
                 </div>
             </div>
@@ -220,10 +210,6 @@
                         <span class="material-symbols-outlined btn-icon">check</span> Apply
                     </button>
                 </div>
-
-                <div class="settings-hint" id="settingsHint">
-                    Device settings are not auto-read. Move a slider to choose a value, then press Apply.
-                </div>
             </div>
 
             <!-- ─── Image Upload ─── -->
@@ -270,33 +256,22 @@
     <div class="modal-overlay" id="setupModal">
         <div class="setup-card">
             <div class="setup-header">
-                <div class="logo-icon" style="margin: 0 auto 16px;">
-                    <span class="material-symbols-outlined" style="font-size:24px;">vpn_key</span>
-                </div>
-                <h2>Setup API Access</h2>
-                <p>Enter the API key shared with you via email or WhatsApp.</p>
+                <img class="setup-logo" src="/assets/icon.ico" alt="Nizi POS Connector">
+                <h2>API Key Required</h2>
+                <p>Enter the API key from the Nizi POS Connector app.</p>
             </div>
 
             <div class="form-group">
-                <label for="apiKeyInput">Your API Token</label>
-                <input type="password" id="apiKeyInput" class="form-control" placeholder="Paste token here...">
+                <label for="apiKeyInput">API Key</label>
+                <input type="password" id="apiKeyInput" class="form-control" placeholder="Paste API key">
             </div>
 
             <div class="setup-footer">
-                <button class="btn btn-primary" onclick="saveApiKey()">
-                    <span class="material-symbols-outlined btn-icon">lock_open</span> Authorize Access
-                </button>
+                <button class="btn btn-primary" onclick="saveApiKey()">Authorize</button>
                 <div class="setup-actions">
-                    <button class="btn btn-outline" type="button" onclick="openContactUs()">
-                        <span class="material-symbols-outlined btn-icon">support_agent</span> Contact Us
-                    </button>
-                    <button class="btn btn-success" type="button" onclick="openWhatsAppSupport()">
-                        <span class="material-symbols-outlined btn-icon">chat</span> Contact on WhatsApp
-                    </button>
+                    <button class="btn btn-outline btn-sm" type="button" onclick="openContactUs()">Support</button>
+                    <button class="btn btn-outline btn-sm" type="button" onclick="openWhatsAppSupport()">WhatsApp</button>
                 </div>
-                <p style="font-size:0.7rem; color:var(--text-muted); text-align:center;">
-                    Need help with the key? Reach out to Yarsa Tech. Contact us on WhatsApp or email.
-                </p>
             </div>
         </div>
     </div>

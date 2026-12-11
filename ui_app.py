@@ -1,54 +1,99 @@
 """
-Nizi POS Connector — floating PyQt6 control panel.
+Nizi POS Connector — SwiftUI / Apple HIG-inspired floating PyQt6 control panel.
 """
 
-import sys
-import os
-import io
-import threading
 import logging
-from PIL import Image
+import os
+import platform
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import Callable, Iterable
 
-from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QComboBox, QLineEdit, QTextEdit, QFileDialog,
-    QFrame, QApplication, QStackedWidget, QSizePolicy,
-    QRadioButton, QButtonGroup, QDialog, QMessageBox,
-    QSlider, QListView, QStyledItemDelegate
+from PyQt6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPropertyAnimation,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+    pyqtSlot,
 )
-from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot, QUrl, QEvent, QTimer
-from PyQt6.QtGui import QFont, QGuiApplication, QIcon, QDesktopServices, QPixmap
+from PyQt6.QtGui import QDesktopServices, QGuiApplication, QIcon, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGraphicsOpacityEffect,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListView,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
 
-from config import APP_NAME
-from theme_support import prefers_light_theme, get_flyout_stylesheet, get_theme_tokens
-from ota.firmware_api import get_languages, build_update_url, extract_model_code
-from ui_components import _resolve_asset_path
-
-def _get_icon(name: str) -> QIcon:
-    """Resolve and return a QIcon for a Material Design SVG asset."""
-    filename = f"icons/{name}.svg" if not name.endswith(".svg") else f"icons/{name}"
-    return QIcon(_resolve_asset_path(filename))
+from config import APP_NAME, APP_VERSION
+from device_manager import (
+    SCREEN_PROFILES,
+    get_device_capabilities,
+    resolve_screen_dimensions,
+)
+from device_responses import collect_device_settings, prepare_device_jpeg
+from ota.firmware_api import build_update_url, extract_model_code, get_languages
+from theme_support import get_flyout_stylesheet, get_theme_tokens, prefers_light_theme
+from ui_components import (
+    CenteredPushButton,
+    CompactItemDelegate,
+    InsetGroupedCard,
+    ModernPromptDialog,
+    SwiftSegmentedControl,
+    SwiftTabBar,
+    _resolve_asset_path,
+    make_hairline_divider,
+    make_section_header,
+    tint_icon,
+)
 
 logger = logging.getLogger(__name__)
 
-# Note: we intentionally do not show app version inside the UI.
 
-# ── Clean & Scroll-Safe ComboBox ─────────────────────────────────────────
+def _ms_to_seconds(value, default_s: int) -> int:
+    """Convert a device-reported millisecond string to seconds; malformed values use *default_s*."""
+    try:
+        return int(str(value).strip()) // 1000
+    except (TypeError, ValueError):
+        return default_s
+
+
+def _get_icon(name: str, color_hex: str | None = None, size: int = 16) -> QIcon:
+    """Resolve and return a monochrome tinted QIcon for a Material SVG asset."""
+    filename = f"icons/{name}.svg" if not name.endswith(".svg") else f"icons/{name}"
+    if color_hex is None:
+        color_hex = get_theme_tokens(prefers_light_theme())["text_secondary"]
+    return tint_icon(filename, color_hex=str(color_hex), size=size)
+
 
 class SafeComboBox(QComboBox):
-    """A clean, scroll-safe QComboBox that:
-    - Never steals focus automatically on window activation or container show (ClickFocus only).
-    - Automatically clears focus once popup closes or an item is picked so focus rings don't linger.
-    - Completely ignores mouse wheel scrolling when the popup is closed, allowing parent scroll areas
-      to scroll smoothly without accidentally modifying dropdown selections.
-    - Uses styled QListView and QStyledItemDelegate for consistent theme rendering.
-    """
+    """Scroll-safe QComboBox with ClickFocus only and clean popup focus reset."""
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self.setView(QListView())
-        self.setItemDelegate(QStyledItemDelegate(self))
+        view = QListView()
+        view.setUniformItemSizes(True)
+        self.setView(view)
+        self.setItemDelegate(CompactItemDelegate(28, self))
         self.activated.connect(lambda _: self.clearFocus())
 
     def hidePopup(self):
@@ -63,11 +108,8 @@ class SafeComboBox(QComboBox):
 
 
 class SafeSlider(QSlider):
-    """A clean, scroll-safe QSlider that:
-    - Completely ignores mouse wheel events to prevent accidental adjustments when scrolling
-      parent containers.
-    - Adheres strictly to ClickFocus policy so mere hovering never acquires focus.
-    """
+    """Scroll-safe QSlider that ignores accidental wheel adjustments."""
+
     def __init__(self, orientation=Qt.Orientation.Horizontal, parent=None):
         super().__init__(orientation, parent)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -80,25 +122,29 @@ class TrayFlyout(QWidget):
     status_updated = pyqtSignal(bool, str)
     upload_status_updated = pyqtSignal(str, str, bool)
     wallpaper_upload_status_updated = pyqtSignal(str, str, bool)
+    wallpaper_progress_updated = pyqtSignal(int)
     toggle_visibility = pyqtSignal()
     languages_loaded = pyqtSignal(list)
-    device_settings_loaded = pyqtSignal(dict)
+    # (on_done callback, controls to re-enable, result) delivered from the device worker.
+    device_task_finished = pyqtSignal(object, object, object)
 
     def __init__(self, device_manager, web_port=9121, on_quit=None):
         super().__init__()
         self.device = device_manager
         self.web_port = web_port
         self.on_quit_callback = on_quit
+        # Single worker thread: every serial round-trip leaves the Qt event loop and
+        # requests reach the device in submission order.
+        self._device_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nizi-ui-device")
 
         self.setWindowTitle(APP_NAME)
         self.setObjectName("mainWindow")
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self.setMinimumWidth(400)
-        self.setMaximumWidth(460)
-        
-        # Constrain max height to 80% of screen to avoid overflow
+        self.setMinimumWidth(420)
+        self.setMaximumWidth(450)
+
         screen_height = QGuiApplication.primaryScreen().availableGeometry().height()
-        self.setMaximumHeight(int(screen_height * 0.8))
+        self.setMaximumHeight(int(screen_height * 0.90))
 
         self.setWindowFlags(
             Qt.WindowType.Window
@@ -108,16 +154,13 @@ class TrayFlyout(QWidget):
             | Qt.WindowType.WindowCloseButtonHint
             | Qt.WindowType.MSWindowsFixedSizeDialogHint
         )
-        # Ensure minimize/maximize are disabled across platforms.
         self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, False)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, False)
-        # Resolve arrow icon path and inject into stylesheet
+
         _base = Path(__file__).resolve().parent
         _arrow = (_base / "assets" / "dropdown_arrow.svg").as_posix()
         app = QApplication.instance()
-        palette_lightness = None
-        if app is not None:
-            palette_lightness = app.palette().window().color().lightness()
+        palette_lightness = app.palette().window().color().lightness() if app is not None else None
         self._light_theme = prefers_light_theme(palette_lightness=palette_lightness)
         self.theme_tokens = get_theme_tokens(self._light_theme)
         self.setStyleSheet(get_flyout_stylesheet(self._light_theme, _arrow))
@@ -125,14 +168,17 @@ class TrayFlyout(QWidget):
         self.status_updated.connect(self._on_status_updated)
         self.upload_status_updated.connect(self._on_upload_status)
         self.wallpaper_upload_status_updated.connect(self._on_wallpaper_upload_status)
+        self.wallpaper_progress_updated.connect(self._on_wallpaper_upload_progress)
         self.toggle_visibility.connect(self._toggle_internal)
         self.languages_loaded.connect(self._on_languages_loaded)
-        self.device_settings_loaded.connect(self._on_device_settings_loaded)
+        self.device_task_finished.connect(self._on_device_task_finished)
 
-        icon_path = os.path.join("assets", "icon.ico")
+        icon_path = _resolve_asset_path("icon.ico")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
-        
+
+        self._page_anim: QPropertyAnimation | None = None
+        self._disposed = False
         self._build_ui()
         self._is_visible = False
 
@@ -151,120 +197,203 @@ class TrayFlyout(QWidget):
     # ── UI Construction ──────────────────────────────────────────────────
 
     def _build_ui(self):
+        c = self.theme_tokens
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
-        
-        from PyQt6.QtWidgets import QScrollArea
+        main_layout.setSpacing(0)
+
+        # ── Pinned Header ────────────────────────────────────────────────
+        self.header_widget = QWidget()
+        header_outer = QVBoxLayout(self.header_widget)
+        header_outer.setContentsMargins(16, 10, 16, 6)
+        header_outer.setSpacing(0)
+
+        header_layout = QHBoxLayout()
+        header_layout.setSpacing(10)
+
+        app_badge = QLabel()
+        app_badge.setFixedSize(28, 28)
+        app_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        app_badge.setStyleSheet("background-color: transparent; border: none;")
+        ico_path = _resolve_asset_path("icon.ico")
+        if os.path.exists(ico_path):
+            pm = QIcon(ico_path).pixmap(QSize(56, 56))
+            if not pm.isNull():
+                pm = pm.scaled(
+                    56,
+                    56,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                pm.setDevicePixelRatio(2)
+                app_badge.setPixmap(pm)
+        header_layout.addWidget(app_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(1)
+
+        title = QLabel("Nizi POS Connector")
+        title.setObjectName("headerTitle")
+        title_col.addWidget(title)
+
+        subtitle = QLabel(f"127.0.0.1:{self.web_port}")
+        subtitle.setObjectName("headerSubtitle")
+        title_col.addWidget(subtitle)
+
+        header_layout.addLayout(title_col)
+        header_layout.addStretch()
+
+        version_lbl = QLabel(f"v{APP_VERSION}")
+        version_lbl.setObjectName("versionLabel")
+        header_layout.addWidget(version_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.btn_theme_toggle = CenteredPushButton()
+        self.btn_theme_toggle.setObjectName("themeToggleBtn")
+        self.btn_theme_toggle.setFixedSize(28, 24)
+        self.btn_theme_toggle.setIconSize(QSize(14, 14))
+        self.btn_theme_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_theme_toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_theme_toggle.clicked.connect(self._toggle_theme)
+        self._update_theme_toggle_icon()
+        header_layout.addWidget(self.btn_theme_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        header_outer.addLayout(header_layout)
+        main_layout.addWidget(self.header_widget)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { background: transparent; } QWidget#scrollContent { background: transparent; }")
-        
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
         scroll_content = QWidget()
         scroll_content.setObjectName("scrollContent")
         self.scroll_content = scroll_content
-        
+
         root = QVBoxLayout(scroll_content)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(12)
-        
+        root.setContentsMargins(16, 2, 16, 10)
+        root.setSpacing(8)
+
         scroll.setWidget(scroll_content)
-        main_layout.addWidget(scroll)
+        main_layout.addWidget(scroll, 1)
 
-        # Header
-        from config import APP_VERSION
-        header_layout = QHBoxLayout()
-        title = QLabel("NIZI POS")
-        title.setObjectName("headerTitle")
-        
-        version_lbl = QLabel(f"v{APP_VERSION}")
-        version_lbl.setObjectName("versionLabel")
-        
-        header_layout.addWidget(title)
-        header_layout.addStretch()
-        header_layout.addWidget(version_lbl)
-        
-        root.addLayout(header_layout)
-
-        # Status card
-        card = QFrame()
-        card.setObjectName("statusCard")
+        # ── Connection Status Card ───────────────────────────────────────
+        card = InsetGroupedCard(object_name="statusCard")
+        card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(12, 12, 12, 12)
+        card_layout.setContentsMargins(14, 10, 14, 10)
         card_layout.setSpacing(8)
 
-        # Mode Selection (Radio Group)
-        self.mode_container = QHBoxLayout()
-        self.mode_container.setSpacing(20)
-        
-        mode_lbl = QLabel("Auto-Connect:")
-        mode_lbl.setObjectName("modeLabel")
-        self.mode_container.addWidget(mode_lbl)
+        # Top row: Status dot + info + Connect/Disconnect button
+        conn_top = QHBoxLayout()
+        conn_top.setSpacing(10)
 
-        self.radio_auto = QRadioButton("Auto")
-        self.radio_manual = QRadioButton("Manual")
-        self.radio_auto.setChecked(True)
-        
-        self.mode_group = QButtonGroup(self)
-        self.mode_group.addButton(self.radio_auto)
-        self.mode_group.addButton(self.radio_manual)
-        self.mode_group.buttonClicked.connect(self._on_mode_changed)
+        self.status_dot = QLabel()
+        self.status_dot.setFixedSize(10, 10)
 
-        self.mode_container.addWidget(self.radio_auto)
-        self.mode_container.addWidget(self.radio_manual)
-        self.mode_container.addStretch()
-        
-        card_layout.addLayout(self.mode_container)
+        status_text_col = QVBoxLayout()
+        status_text_col.setContentsMargins(0, 0, 0, 0)
+        status_text_col.setSpacing(2)
+
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(7)
+        status_row.addWidget(self.status_dot, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.status_label = QLabel("Disconnected")
         self.status_label.setObjectName("statusLabel")
-        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        card_layout.addWidget(self.status_label)
+        status_row.addWidget(self.status_label)
+        status_row.addStretch()
+        status_text_col.addLayout(status_row)
 
         self.instruction_label = QLabel("Plug in device to get started.")
         self.instruction_label.setObjectName("instructionLabel")
-        self.instruction_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        card_layout.addWidget(self.instruction_label)
+        status_text_col.addWidget(self.instruction_label)
 
         self.firmware_label = QLabel("")
         self.firmware_label.setObjectName("instructionLabel")
-        self.firmware_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.firmware_label.setVisible(False)
-        card_layout.addWidget(self.firmware_label)
+        status_text_col.addWidget(self.firmware_label)
 
-        self.update_available_label = QLabel("Firmware update available")
-        self.update_available_label.setObjectName("instructionLabel")
-        self.update_available_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.update_available_label.setStyleSheet(f"color: {self.theme_tokens['warning_text']}; font-weight: 600;")
-        self.update_available_label.setVisible(False)
-        card_layout.addWidget(self.update_available_label)
+        conn_top.addLayout(status_text_col, 1)
 
-        self.btn_update_firmware = QPushButton("Open Update Page")
-        self.btn_update_firmware.setIcon(_get_icon("download"))
-        self.btn_update_firmware.setObjectName("warningBtn")
-        self.btn_update_firmware.clicked.connect(self._open_firmware_update_page)
-        self.btn_update_firmware.setVisible(False)
-        card_layout.addWidget(self.btn_update_firmware)
-
-        self.btn_action = QPushButton("Connect Now")
-        self.btn_action.setIcon(_get_icon("power"))
+        self.btn_action = CenteredPushButton("Connect")
+        self.btn_action.setIcon(_get_icon("link", "#ffffff", size=16))
+        self.btn_action.setIconSize(QSize(16, 16))
         self.btn_action.setObjectName("connectBtn")
+        self.btn_action.setFixedHeight(32)
+        self.btn_action.setMinimumWidth(118)
         self.btn_action.clicked.connect(self._manual_connect)
-        card_layout.addWidget(self.btn_action)
+        conn_top.addWidget(self.btn_action, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        # Port selection area (only visible when disconnected)
+        card_layout.addLayout(conn_top)
+
+        # Firmware update inline hairline row (flat, no nested warning box)
+        self.update_banner = QFrame()
+        self.update_banner.setObjectName("updateBanner")
+        banner_outer = QVBoxLayout(self.update_banner)
+        banner_outer.setContentsMargins(0, 0, 0, 0)
+        banner_outer.setSpacing(6)
+        banner_outer.addWidget(make_hairline_divider())
+
+        banner_layout = QHBoxLayout()
+        banner_layout.setContentsMargins(0, 0, 0, 0)
+        banner_layout.setSpacing(8)
+
+        self.update_available_label = QLabel("Update available")
+        self.update_available_label.setStyleSheet(
+            f"color: {c['warning_text']}; font-size: 8.5pt; font-weight: 600; background: transparent;"
+        )
+        banner_layout.addWidget(self.update_available_label, 1)
+
+        self.btn_update_firmware = CenteredPushButton("Update Device Firmware")
+        self.btn_update_firmware.setIcon(_get_icon("download", str(c["text_primary"]), size=14))
+        self.btn_update_firmware.setIconSize(QSize(14, 14))
+        self.btn_update_firmware.setObjectName("secondaryBtn")
+        self.btn_update_firmware.setFixedHeight(28)
+        self.btn_update_firmware.clicked.connect(self._open_firmware_update_page)
+        banner_layout.addWidget(self.btn_update_firmware)
+        banner_outer.addLayout(banner_layout)
+
+        self.update_banner.setVisible(False)
+        self.update_available_label.setVisible(False)
+        self.btn_update_firmware.setVisible(False)
+        card_layout.addWidget(self.update_banner)
+
+        card_layout.addWidget(make_hairline_divider())
+
+        # Mode Selection Row (Segmented Control + synced hidden radios)
+        self.mode_container = QHBoxLayout()
+        self.mode_container.setSpacing(10)
+
+        mode_lbl = QLabel("Auto-Connect")
+        mode_lbl.setObjectName("modeLabel")
+        self.mode_container.addWidget(mode_lbl)
+        self.mode_container.addStretch()
+
+        self.mode_segmented = SwiftSegmentedControl(["Auto", "Manual"])
+        self.mode_segmented.set_theme(self._light_theme)
+        self.mode_segmented.setFixedWidth(156)
+        self.mode_segmented.currentIndexChanged.connect(self._on_mode_segmented_changed)
+        self.mode_container.addWidget(self.mode_segmented)
+
+        card_layout.addLayout(self.mode_container)
+
+        # Port selection area (visible only in Manual + Disconnected)
         self.port_selection_container = QWidget()
         port_layout = QVBoxLayout(self.port_selection_container)
-        port_layout.setContentsMargins(0, 8, 0, 0)
-        port_layout.setSpacing(8)
+        port_layout.setContentsMargins(0, 2, 0, 0)
+        port_layout.setSpacing(6)
+        port_layout.addWidget(make_hairline_divider())
 
         port_header = QHBoxLayout()
-        port_header.addWidget(self._make_field_label("Select Port Manually"))
+        port_header.addWidget(self._make_field_label("Serial Port"))
         port_header.addStretch()
-        
-        self.btn_rescan = QPushButton("Rescan")
-        self.btn_rescan.setIcon(_get_icon("refresh"))
+
+        self.btn_rescan = CenteredPushButton("Rescan")
+        self.btn_rescan.setIcon(_get_icon("refresh", str(c["text_secondary"]), size=14))
+        self.btn_rescan.setIconSize(QSize(14, 14))
         self.btn_rescan.setObjectName("ghostBtn")
         self.btn_rescan.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_rescan.clicked.connect(self._rescan_ports)
@@ -272,72 +401,66 @@ class TrayFlyout(QWidget):
         port_layout.addLayout(port_header)
 
         self.port_dropdown = SafeComboBox()
-        self.port_dropdown.setPlaceholderText("Select a port...")
+        self.port_dropdown.setPlaceholderText("Select a port…")
         port_layout.addWidget(self.port_dropdown)
-        
-        card_layout.addWidget(self.port_selection_container)
 
+        card_layout.addWidget(self.port_selection_container)
         root.addWidget(card)
 
-        # ── Commands area (hidden when disconnected) ─────────────────────
+        # ── Control Panel ────────────────────────────────────────────────
         self.commands_container = QWidget()
+        self.commands_container.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         commands_layout = QVBoxLayout(self.commands_container)
         commands_layout.setContentsMargins(0, 0, 0, 0)
-        commands_layout.setSpacing(12)
+        commands_layout.setSpacing(10)
 
-        # Separator
-        sep = QFrame()
-        sep.setObjectName("separator")
-        sep.setFrameShape(QFrame.Shape.HLine)
-        commands_layout.addWidget(sep)
+        commands_layout.addWidget(make_section_header("Control Panel"))
 
-        # Section title + dropdown row
-        section_row = QHBoxLayout()
-        section_lbl = QLabel("Control Panel")
-        section_lbl.setObjectName("sectionTitle")
-        section_row.addWidget(section_lbl)
-        section_row.addStretch()
-
-        self.page_selector = SafeComboBox()
-        self.page_selector.addItems([
-            "Quick Actions",
-            "Device Config",
-            "Upload Images",
-            "Status Screen",
-            "QR Display",
-            "Text Display",
-            "Idle Mode",
-        ])
-        self.page_selector.setMinimumWidth(120)
-        self.page_selector.setMaxVisibleItems(10)
+        self.page_selector = SwiftTabBar(
+            [
+                ("Quick Actions", "Quick", "light_mode"),
+                ("Device Config", "Config", "settings"),
+                ("Upload Images", "Images", "folder_open"),
+                ("Status Screen", "Status", "info"),
+                ("QR Display", "QR", "qr_code_2"),
+                ("Text Display", "Text", "send"),
+                ("Idle Mode", "Idle", "bedtime"),
+            ]
+        )
+        self.page_selector.set_theme(self._light_theme)
         self.page_selector.currentIndexChanged.connect(self._switch_page)
-        section_row.addWidget(self.page_selector)
-        commands_layout.addLayout(section_row)
+        commands_layout.addWidget(self.page_selector)
 
-        # Stacked pages — order must match addItems above
         self.stack = QStackedWidget()
-        self.stack.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self.stack.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         commands_layout.addWidget(self.stack)
 
-        self._build_page_quick()          # index 0 — Quick Actions
-        self._build_page_device_config()  # index 1 — Device Config
-        self._build_page_upload_images()  # index 2 — Upload Images
-        self._build_page_status()         # index 3 — Status Screen
-        self._build_page_qr()             # index 4 — QR Display
-        self._build_page_text()           # index 5 — Text Display
-        self._build_page_idle_mode()      # index 6 — Idle Mode
-        self.page_selector.setCurrentIndex(0)  # default: Quick Actions
-        self._switch_page(0)  # explicitly trigger the size policy update
-        
+        self._build_page_quick()          # 0
+        self._build_page_device_config()  # 1
+        self._build_page_upload_images()  # 2
+        self._build_page_status()         # 3
+        self._build_page_qr()             # 4
+        self._build_page_text()           # 5
+        self._build_page_idle_mode()      # 6
+        self.page_selector.setCurrentIndex(0)
+        self._switch_page(0, animate=False)
+
         root.addWidget(self.commands_container)
+        root.addStretch(1)
 
-        # Footer
-        root.addStretch()
-        
+        # ── Pinned Footer Utility Bar ────────────────────────────────────
+        self.footer_widget = QWidget()
+        footer_outer = QVBoxLayout(self.footer_widget)
+        footer_outer.setContentsMargins(16, 0, 16, 10)
+        footer_outer.setSpacing(6)
+        footer_outer.addWidget(make_hairline_divider())
+
         footer_layout = QHBoxLayout()
+        footer_layout.setContentsMargins(0, 0, 0, 0)
 
-        self.btn_settings = QPushButton("Settings")
-        self.btn_settings.setIcon(_get_icon("settings"))
+        self.btn_settings = CenteredPushButton("Settings…")
+        self.btn_settings.setIcon(_get_icon("settings", str(c["text_muted"]), size=14))
+        self.btn_settings.setIconSize(QSize(14, 14))
         self.btn_settings.setObjectName("ghostBtn")
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_settings.clicked.connect(self._open_settings)
@@ -345,30 +468,29 @@ class TrayFlyout(QWidget):
 
         footer_layout.addStretch()
 
-        self.btn_quit = QPushButton("Quit")
-        self.btn_quit.setIcon(_get_icon("cancel"))
+        self.btn_quit = CenteredPushButton("Quit")
+        self.btn_quit.setIcon(_get_icon("logout", str(c["text_muted"]), size=14))
+        self.btn_quit.setIconSize(QSize(14, 14))
         self.btn_quit.setObjectName("ghostBtn")
         self.btn_quit.clicked.connect(self._quit_app)
         footer_layout.addWidget(self.btn_quit)
 
-        root.addLayout(footer_layout)
+        footer_outer.addLayout(footer_layout)
+        main_layout.addWidget(self.footer_widget)
 
-        # Prevent buttons and radio buttons from holding persistent focus or dotted outlines
         for btn in self.findChildren(QPushButton):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        for radio in self.findChildren(QRadioButton):
-            radio.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            radio.setCursor(Qt.CursorShape.PointingHandCursor)
+            if not btn.icon().isNull() and btn not in (self.btn_settings, self.btn_quit, self.btn_rescan, self.btn_theme_toggle) and not btn.objectName().startswith("tab") and btn.parent() is not self.page_selector:
+                btn.setIconSize(QSize(16, 16))
 
-        # Clear focus when clicking on background/cards
         scroll_content.installEventFilter(self)
         card.installEventFilter(self)
         self.commands_container.installEventFilter(self)
 
     # ── Page Builders ────────────────────────────────────────────────────
 
-    def _make_field_label(self, text):
+    def _make_field_label(self, text: str) -> QLabel:
         lbl = QLabel(text)
         lbl.setObjectName("fieldLabel")
         return lbl
@@ -377,9 +499,14 @@ class TrayFlyout(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(10)
 
-        layout.addWidget(self._make_field_label("Type"))
+        card = InsetGroupedCard()
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(14, 12, 14, 14)
+        cl.setSpacing(8)
+
+        cl.addWidget(self._make_field_label("Screen Type"))
         self.status_type = SafeComboBox()
         self.status_type.addItems([
             "INFO — Information",
@@ -389,225 +516,283 @@ class TrayFlyout(QWidget):
             "WARN — Warning",
         ])
         self.status_type.currentTextChanged.connect(self._on_status_type_change)
-        layout.addWidget(self.status_type)
+        cl.addWidget(self.status_type)
 
-        layout.addWidget(self._make_field_label("Title / Amount"))
-        # Default to INFO so the initial dropdown selection matches fields.
+        cl.addWidget(self._make_field_label("Title / Amount"))
         self.status_field1 = QLineEdit("Important")
-        layout.addWidget(self.status_field1)
+        cl.addWidget(self.status_field1)
 
-        layout.addWidget(self._make_field_label("Message"))
+        cl.addWidget(self._make_field_label("Message"))
         self.status_field2 = QLineEdit("Keep device connected")
-        layout.addWidget(self.status_field2)
+        cl.addWidget(self.status_field2)
 
-        # Ensure fields match the dropdown initial selection (especially after reordering).
         self._on_status_type_change(self.status_type.currentText())
 
-        layout.addSpacing(12)
-        self.btn_send_status = QPushButton("Send")
-        self.btn_send_status.setIcon(_get_icon("send"))
+        cl.addSpacing(4)
+        self.btn_send_status = CenteredPushButton("Send Status")
+        self.btn_send_status.setIcon(_get_icon("send", "#ffffff"))
         self.btn_send_status.setObjectName("primaryBtn")
+        self.btn_send_status.setFixedHeight(34)
         self.btn_send_status.clicked.connect(self._send_status)
-        layout.addWidget(self.btn_send_status)
+        cl.addWidget(self.btn_send_status)
 
         self.status_feedback = QLabel("")
         self.status_feedback.setObjectName("instructionLabel")
         self.status_feedback.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_feedback.setVisible(False)
-        layout.addWidget(self.status_feedback)
+        cl.addWidget(self.status_feedback)
 
+        layout.addWidget(card)
         self.stack.addWidget(page)
 
     def _build_page_qr(self):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(10)
 
-        layout.addWidget(self._make_field_label("Amount"))
+        card = InsetGroupedCard()
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(14, 10, 14, 12)
+        cl.setSpacing(6)
+
+        cl.addWidget(self._make_field_label("Amount"))
         self.qr_amount = QLineEdit("Rs. 123.45")
-        layout.addWidget(self.qr_amount)
+        cl.addWidget(self.qr_amount)
 
-        layout.addWidget(self._make_field_label("Scan Text"))
+        cl.addWidget(self._make_field_label("Scan Text"))
         self.qr_scan_text = QLineEdit("SCAN TO PAY")
-        layout.addWidget(self.qr_scan_text)
+        cl.addWidget(self.qr_scan_text)
 
-        layout.addWidget(self._make_field_label("QR Payload"))
+        cl.addWidget(self._make_field_label("QR Payload"))
         self.qr_payload = QTextEdit()
-        self.qr_payload.setPlaceholderText("Paste QR payload data here...")
-        self.qr_payload.setMaximumHeight(70)
-        layout.addWidget(self.qr_payload)
+        self.qr_payload.setPlaceholderText("Paste QR payload data here…")
+        self.qr_payload.setMaximumHeight(54)
+        cl.addWidget(self.qr_payload)
 
-        layout.addSpacing(12)
-        self.btn_send_qr = QPushButton("Send")
-        self.btn_send_qr.setIcon(_get_icon("send"))
+        cl.addSpacing(4)
+        self.btn_send_qr = CenteredPushButton("Send QR")
+        self.btn_send_qr.setIcon(_get_icon("send", "#ffffff"))
         self.btn_send_qr.setObjectName("primaryBtn")
+        self.btn_send_qr.setFixedHeight(34)
         self.btn_send_qr.clicked.connect(self._send_qr)
-        layout.addWidget(self.btn_send_qr)
+        cl.addWidget(self.btn_send_qr)
 
         self.qr_feedback = QLabel("")
         self.qr_feedback.setObjectName("instructionLabel")
         self.qr_feedback.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.qr_feedback.setVisible(False)
-        layout.addWidget(self.qr_feedback)
+        cl.addWidget(self.qr_feedback)
 
+        layout.addWidget(card)
         self.stack.addWidget(page)
 
     def _build_page_text(self):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(10)
 
-        layout.addWidget(self._make_field_label("Title"))
+        card = InsetGroupedCard()
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(14, 10, 14, 12)
+        cl.setSpacing(6)
+
+        cl.addWidget(self._make_field_label("Title"))
         self.text_title = QLineEdit("Main Title")
-        layout.addWidget(self.text_title)
+        cl.addWidget(self.text_title)
 
-        layout.addWidget(self._make_field_label("Subtitle"))
+        cl.addWidget(self._make_field_label("Subtitle"))
         self.text_subtitle = QLineEdit("Subtitle")
-        layout.addWidget(self.text_subtitle)
+        cl.addWidget(self.text_subtitle)
 
-        layout.addWidget(self._make_field_label("Message"))
+        cl.addWidget(self._make_field_label("Message"))
         self.text_msg = QTextEdit()
         self.text_msg.setPlainText("Message body")
-        self.text_msg.setMaximumHeight(70)
-        layout.addWidget(self.text_msg)
+        self.text_msg.setMaximumHeight(54)
+        cl.addWidget(self.text_msg)
 
-        layout.addSpacing(12)
-        self.btn_send_text = QPushButton("Send")
-        self.btn_send_text.setIcon(_get_icon("send"))
+        cl.addSpacing(4)
+        self.btn_send_text = CenteredPushButton("Send Text")
+        self.btn_send_text.setIcon(_get_icon("send", "#ffffff"))
         self.btn_send_text.setObjectName("primaryBtn")
+        self.btn_send_text.setFixedHeight(34)
         self.btn_send_text.clicked.connect(self._send_text)
-        layout.addWidget(self.btn_send_text)
+        cl.addWidget(self.btn_send_text)
 
         self.text_feedback = QLabel("")
         self.text_feedback.setObjectName("instructionLabel")
         self.text_feedback.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.text_feedback.setVisible(False)
-        layout.addWidget(self.text_feedback)
+        cl.addWidget(self.text_feedback)
 
+        layout.addWidget(card)
         self.stack.addWidget(page)
 
     def _build_page_upload_images(self):
+        c = self.theme_tokens
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(8)
 
-        # ── SECTION 1: Wallpaper Image (Saves on Device) ──────────────────
-        wall_card = QFrame()
-        wall_card.setObjectName("statusCard")
+        # Section 1: Persistent Wallpaper
+        wall_card = InsetGroupedCard(object_name="statusCard")
         wall_card_layout = QVBoxLayout(wall_card)
-        wall_card_layout.setContentsMargins(12, 12, 12, 12)
+        wall_card_layout.setContentsMargins(12, 10, 12, 10)
         wall_card_layout.setSpacing(6)
 
-        wall_title = QLabel("Wallpaper Image (Saves on Device)")
-        wall_title.setStyleSheet(f"font-weight: 700; color: {self.theme_tokens["text_primary"]}; font-size: 10pt;")
+        wall_title = QLabel("Wallpaper")
+        wall_title.setStyleSheet(f"font-weight: 600; color: {c['text_primary']}; font-size: 9.5pt;")
+        self._wall_title = wall_title
         wall_card_layout.addWidget(wall_title)
 
         self.wallpaper_file_path = None
 
-        wall_card_layout.addWidget(self._make_field_label("Wallpaper Slot"))
+        wall_opts_grid = QGridLayout()
+        wall_opts_grid.setContentsMargins(0, 0, 0, 0)
+        wall_opts_grid.setHorizontalSpacing(8)
+        wall_opts_grid.setVerticalSpacing(2)
+
+        wall_opts_grid.addWidget(self._make_field_label("Wallpaper Slot"), 0, 0)
+        wall_opts_grid.addWidget(self._make_field_label("Screen Size"), 0, 1)
+
         self.wallpaper_slot = SafeComboBox()
-        self.wallpaper_slot.addItems(["IMG1 — Primary", "IMG2 — Secondary (for Cycle mode)"])
-        wall_card_layout.addWidget(self.wallpaper_slot)
+        self.wallpaper_slot.addItems(["IMG1 — Primary", "IMG2 — Secondary"])
+        wall_opts_grid.addWidget(self.wallpaper_slot, 1, 0)
 
-        self.btn_select_wallpaper = QPushButton("Browse Wallpaper…")
-        self.btn_select_wallpaper.setIcon(_get_icon("folder_open"))
-        self.btn_select_wallpaper.setObjectName("secondaryBtn")
-        self.btn_select_wallpaper.clicked.connect(self._select_wallpaper)
-        wall_card_layout.addWidget(self.btn_select_wallpaper)
+        self.wallpaper_size = SafeComboBox()
+        self.wallpaper_size.addItems([p["label"] for p in SCREEN_PROFILES])
+        wall_opts_grid.addWidget(self.wallpaper_size, 1, 1)
+        wall_opts_grid.setColumnStretch(0, 1)
+        wall_opts_grid.setColumnStretch(1, 1)
+        wall_card_layout.addLayout(wall_opts_grid)
 
-        # Wallpaper Preview
-        self.wallpaper_preview = QLabel("No Wallpaper Selected")
+        wall_picker_row = QHBoxLayout()
+        wall_picker_row.setContentsMargins(0, 2, 0, 2)
+        wall_picker_row.setSpacing(10)
+
+        self.wallpaper_preview = QLabel("No Image")
         self.wallpaper_preview.setObjectName("imagePreview")
         self.wallpaper_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.wallpaper_preview.setFixedSize(160, 120)
-        
-        preview_container_wall = QWidget()
-        preview_layout_wall = QHBoxLayout(preview_container_wall)
-        preview_layout_wall.setContentsMargins(0, 2, 0, 2)
-        preview_layout_wall.addWidget(self.wallpaper_preview, 0, Qt.AlignmentFlag.AlignCenter)
-        wall_card_layout.addWidget(preview_container_wall)
+        self.wallpaper_preview.setFixedSize(68, 56)
+        wall_picker_row.addWidget(self.wallpaper_preview)
+
+        wall_picker_col = QVBoxLayout()
+        wall_picker_col.setContentsMargins(0, 0, 0, 0)
+        wall_picker_col.setSpacing(4)
+        wall_picker_col.addStretch()
 
         self.wallpaper_label = QLabel("No wallpaper selected")
         self.wallpaper_label.setObjectName("instructionLabel")
-        self.wallpaper_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        wall_card_layout.addWidget(self.wallpaper_label)
+        self.wallpaper_label.setWordWrap(True)
+        wall_picker_col.addWidget(self.wallpaper_label)
 
-        wall_card_layout.addWidget(self._make_field_label("Screen Size"))
-        self.wallpaper_size = SafeComboBox()
-        self.wallpaper_size.addItems(["B30/B31 — 2.8 inch (240×320)", "B32/B33 — 3.5 inch (320×480)"])
-        wall_card_layout.addWidget(self.wallpaper_size)
+        self.btn_select_wallpaper = CenteredPushButton("Browse Wallpaper…")
+        self.btn_select_wallpaper.setIcon(_get_icon("folder_open", str(c["text_primary"])))
+        self.btn_select_wallpaper.setObjectName("secondaryBtn")
+        self.btn_select_wallpaper.setFixedHeight(32)
+        self.btn_select_wallpaper.clicked.connect(self._select_wallpaper)
+        wall_picker_col.addWidget(self.btn_select_wallpaper)
+        wall_picker_col.addStretch()
 
-        self.btn_upload_wallpaper = QPushButton("Save Wallpaper to Device")
-        self.btn_upload_wallpaper.setIcon(_get_icon("download"))
+        wall_picker_row.addLayout(wall_picker_col, 1)
+        wall_card_layout.addLayout(wall_picker_row)
+
+        self.btn_upload_wallpaper = CenteredPushButton("Save Wallpaper to Device")
+        self.btn_upload_wallpaper.setIcon(_get_icon("download", "#ffffff"))
         self.btn_upload_wallpaper.setObjectName("primaryBtn")
+        self.btn_upload_wallpaper.setFixedHeight(34)
         self.btn_upload_wallpaper.clicked.connect(self._upload_wallpaper)
         self.btn_upload_wallpaper.setEnabled(False)
         wall_card_layout.addWidget(self.btn_upload_wallpaper)
 
+        self.wallpaper_feedback = QLabel("")
+        self.wallpaper_feedback.setObjectName("instructionLabel")
+        self.wallpaper_feedback.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.wallpaper_feedback.setVisible(False)
+        wall_card_layout.addWidget(self.wallpaper_feedback)
+
         layout.addWidget(wall_card)
 
-        # ── SECTION 2: Temporary Image (Real-time Preview) ────────────────
-        temp_card = QFrame()
-        temp_card.setObjectName("statusCard")
+        # Section 2: Preview Image
+        temp_card = InsetGroupedCard(object_name="statusCard")
         temp_card_layout = QVBoxLayout(temp_card)
-        temp_card_layout.setContentsMargins(12, 12, 12, 12)
+        temp_card_layout.setContentsMargins(12, 10, 12, 10)
         temp_card_layout.setSpacing(6)
 
-        temp_title = QLabel("Temporary Image (Real-time Preview)")
-        temp_title.setStyleSheet(f"font-weight: 700; color: {self.theme_tokens["text_primary"]}; font-size: 10pt;")
+        temp_title = QLabel("Preview Image")
+        temp_title.setStyleSheet(f"font-weight: 600; color: {c['text_primary']}; font-size: 9.5pt;")
+        self._temp_title = temp_title
         temp_card_layout.addWidget(temp_title)
 
         self.preview_file_path = None
 
-        self.btn_select_preview = QPushButton("Browse Preview Image…")
-        self.btn_select_preview.setIcon(_get_icon("folder_open"))
-        self.btn_select_preview.setObjectName("secondaryBtn")
-        self.btn_select_preview.clicked.connect(self._select_preview_image)
-        temp_card_layout.addWidget(self.btn_select_preview)
+        temp_picker_row = QHBoxLayout()
+        temp_picker_row.setContentsMargins(0, 2, 0, 2)
+        temp_picker_row.setSpacing(10)
 
-        # Preview Image Preview
-        self.preview_image_preview = QLabel("No Preview Selected")
+        self.preview_image_preview = QLabel("No Image")
         self.preview_image_preview.setObjectName("imagePreview")
         self.preview_image_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_image_preview.setFixedSize(160, 120)
-        
-        preview_container_temp = QWidget()
-        preview_layout_temp = QHBoxLayout(preview_container_temp)
-        preview_layout_temp.setContentsMargins(0, 2, 0, 2)
-        preview_layout_temp.addWidget(self.preview_image_preview, 0, Qt.AlignmentFlag.AlignCenter)
-        temp_card_layout.addWidget(preview_container_temp)
+        self.preview_image_preview.setFixedSize(68, 56)
+        temp_picker_row.addWidget(self.preview_image_preview)
+
+        temp_picker_col = QVBoxLayout()
+        temp_picker_col.setContentsMargins(0, 0, 0, 0)
+        temp_picker_col.setSpacing(4)
+        temp_picker_col.addStretch()
 
         self.preview_label = QLabel("No preview image selected")
         self.preview_label.setObjectName("instructionLabel")
-        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        temp_card_layout.addWidget(self.preview_label)
+        self.preview_label.setWordWrap(True)
+        temp_picker_col.addWidget(self.preview_label)
+
+        self.btn_select_preview = CenteredPushButton("Browse Preview Image…")
+        self.btn_select_preview.setIcon(_get_icon("folder_open", str(c["text_primary"])))
+        self.btn_select_preview.setObjectName("secondaryBtn")
+        self.btn_select_preview.setFixedHeight(32)
+        self.btn_select_preview.clicked.connect(self._select_preview_image)
+        temp_picker_col.addWidget(self.btn_select_preview)
+        temp_picker_col.addStretch()
+
+        temp_picker_row.addLayout(temp_picker_col, 1)
+        temp_card_layout.addLayout(temp_picker_row)
 
         temp_card_layout.addWidget(self._make_field_label("Screen Size"))
         self.preview_size = SafeComboBox()
-        self.preview_size.addItems(["B30/B31 — 2.8 inch (240×320)", "B32/B33 — 3.5 inch (320×480)"])
+        self.preview_size.addItems([p["label"] for p in SCREEN_PROFILES])
         temp_card_layout.addWidget(self.preview_size)
 
-        self.btn_upload_preview = QPushButton("Show Preview on Device")
-        self.btn_upload_preview.setIcon(_get_icon("send"))
+        self.btn_upload_preview = CenteredPushButton("Show Preview on Device")
+        self.btn_upload_preview.setIcon(_get_icon("send", "#ffffff"))
         self.btn_upload_preview.setObjectName("primaryBtn")
+        self.btn_upload_preview.setFixedHeight(34)
         self.btn_upload_preview.clicked.connect(self._upload_preview_image)
         self.btn_upload_preview.setEnabled(False)
         temp_card_layout.addWidget(self.btn_upload_preview)
 
-        layout.addWidget(temp_card)
+        self.preview_feedback = QLabel("")
+        self.preview_feedback.setObjectName("instructionLabel")
+        self.preview_feedback.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_feedback.setVisible(False)
+        temp_card_layout.addWidget(self.preview_feedback)
 
+        layout.addWidget(temp_card)
         self.stack.addWidget(page)
 
     def _build_page_idle_mode(self):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(10)
 
-        layout.addWidget(self._make_field_label("Idle Mode"))
+        card = InsetGroupedCard()
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(14, 12, 14, 14)
+        cl.setSpacing(8)
+
+        cl.addWidget(self._make_field_label("Idle Mode"))
         self.idle_mode_dropdown = SafeComboBox()
         self.idle_mode_dropdown.addItems([
             "SLEEP_WAKE — Sleep/Wake Cycle (Default)",
@@ -616,13 +801,12 @@ class TrayFlyout(QWidget):
             "SLEEP — Sleep After Inactivity",
         ])
         self.idle_mode_dropdown.currentIndexChanged.connect(self._on_idle_mode_change)
-        layout.addWidget(self.idle_mode_dropdown)
+        cl.addWidget(self.idle_mode_dropdown)
 
-        # Dynamic fields container
         self.idle_fields_container = QWidget()
         self.idle_fields_layout = QVBoxLayout(self.idle_fields_container)
-        self.idle_fields_layout.setContentsMargins(0, 4, 0, 0)
-        self.idle_fields_layout.setSpacing(8)
+        self.idle_fields_layout.setContentsMargins(0, 2, 0, 0)
+        self.idle_fields_layout.setSpacing(6)
 
         self.idle_img1_label = self._make_field_label("Image Name")
         self.idle_img1 = SafeComboBox()
@@ -630,221 +814,268 @@ class TrayFlyout(QWidget):
         self.idle_fields_layout.addWidget(self.idle_img1_label)
         self.idle_fields_layout.addWidget(self.idle_img1)
 
-        self.idle_sleep_sec_label = self._make_field_label("Sleep Duration (seconds) [Min: 30]")
-        self.idle_sleep_sec = QLineEdit("30")
-        self.idle_fields_layout.addWidget(self.idle_sleep_sec_label)
-        self.idle_fields_layout.addWidget(self.idle_sleep_sec)
+        sleep_wake_row = QHBoxLayout()
+        sleep_wake_row.setContentsMargins(0, 0, 0, 0)
+        sleep_wake_row.setSpacing(8)
 
-        self.idle_wake_sec_label = self._make_field_label("Wake Duration (seconds)")
+        sleep_col = QVBoxLayout()
+        sleep_col.setContentsMargins(0, 0, 0, 0)
+        sleep_col.setSpacing(2)
+        self.idle_sleep_sec_label = self._make_field_label("Sleep (s) [Min: 30]")
+        self.idle_sleep_sec = QLineEdit("30")
+        sleep_col.addWidget(self.idle_sleep_sec_label)
+        sleep_col.addWidget(self.idle_sleep_sec)
+        sleep_wake_row.addLayout(sleep_col, 1)
+
+        wake_col = QVBoxLayout()
+        wake_col.setContentsMargins(0, 0, 0, 0)
+        wake_col.setSpacing(2)
+        self.idle_wake_sec_label = self._make_field_label("Wake (s)")
         self.idle_wake_sec = QLineEdit("120")
-        self.idle_fields_layout.addWidget(self.idle_wake_sec_label)
-        self.idle_fields_layout.addWidget(self.idle_wake_sec)
+        wake_col.addWidget(self.idle_wake_sec_label)
+        wake_col.addWidget(self.idle_wake_sec)
+        sleep_wake_row.addLayout(wake_col, 1)
+
+        self.idle_fields_layout.addLayout(sleep_wake_row)
 
         self.idle_img2_label = self._make_field_label("Image 2 Name")
         self.idle_img2 = SafeComboBox()
         self.idle_img2.addItems(["IMG1", "IMG2"])
-        self.idle_img2.setCurrentIndex(1)  # Default to IMG2
+        self.idle_img2.setCurrentIndex(1)
         self.idle_fields_layout.addWidget(self.idle_img2_label)
         self.idle_fields_layout.addWidget(self.idle_img2)
 
-        self.idle_time1_sec_label = self._make_field_label("Image 1 Duration (seconds)")
+        cycle_row = QHBoxLayout()
+        cycle_row.setContentsMargins(0, 0, 0, 0)
+        cycle_row.setSpacing(8)
+
+        t1_col = QVBoxLayout()
+        t1_col.setContentsMargins(0, 0, 0, 0)
+        t1_col.setSpacing(2)
+        self.idle_time1_sec_label = self._make_field_label("Image 1 (s)")
         self.idle_time1_sec = QLineEdit("60")
-        self.idle_fields_layout.addWidget(self.idle_time1_sec_label)
-        self.idle_fields_layout.addWidget(self.idle_time1_sec)
+        t1_col.addWidget(self.idle_time1_sec_label)
+        t1_col.addWidget(self.idle_time1_sec)
+        cycle_row.addLayout(t1_col, 1)
 
-        self.idle_time2_sec_label = self._make_field_label("Image 2 Duration (seconds)")
+        t2_col = QVBoxLayout()
+        t2_col.setContentsMargins(0, 0, 0, 0)
+        t2_col.setSpacing(2)
+        self.idle_time2_sec_label = self._make_field_label("Image 2 (s)")
         self.idle_time2_sec = QLineEdit("60")
-        self.idle_fields_layout.addWidget(self.idle_time2_sec_label)
-        self.idle_fields_layout.addWidget(self.idle_time2_sec)
+        t2_col.addWidget(self.idle_time2_sec_label)
+        t2_col.addWidget(self.idle_time2_sec)
+        cycle_row.addLayout(t2_col, 1)
 
-        layout.addWidget(self.idle_fields_container)
+        self.idle_fields_layout.addLayout(cycle_row)
 
-        layout.addSpacing(12)
-        self.btn_set_idle = QPushButton("Set Idle Mode")
-        self.btn_set_idle.setIcon(_get_icon("bedtime"))
+        cl.addWidget(self.idle_fields_container)
+
+        cl.addSpacing(4)
+        self.btn_set_idle = CenteredPushButton("Set Idle Mode")
+        self.btn_set_idle.setIcon(_get_icon("bedtime", "#ffffff"))
         self.btn_set_idle.setObjectName("primaryBtn")
+        self.btn_set_idle.setFixedHeight(34)
         self.btn_set_idle.clicked.connect(self._send_idle_mode)
-        layout.addWidget(self.btn_set_idle)
+        cl.addWidget(self.btn_set_idle)
 
         self.idle_mode_feedback = QLabel("")
         self.idle_mode_feedback.setObjectName("instructionLabel")
         self.idle_mode_feedback.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.idle_mode_feedback.setVisible(False)
-        layout.addWidget(self.idle_mode_feedback)
+        cl.addWidget(self.idle_mode_feedback)
 
-        # Initialize field visibility
+        layout.addWidget(card)
         self._on_idle_mode_change(0)
-
         self.stack.addWidget(page)
 
-
-
     def _build_page_device_config(self):
+        c = self.theme_tokens
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(10)
 
-        # ── Volume ──────────────────────────────────────────────────────
+        # ── Audio & Display Card ─────────────────────────────────────────
+        audio_card = InsetGroupedCard()
+        al = QVBoxLayout(audio_card)
+        al.setContentsMargins(14, 12, 14, 12)
+        al.setSpacing(8)
+
         vol_header = QHBoxLayout()
         vol_header.addWidget(self._make_field_label("Volume"))
         vol_header.addStretch()
         self.volume_val_label = QLabel("80%")
-        self.volume_val_label.setStyleSheet(f"color: {self.theme_tokens["text_secondary"]}; font-weight: 600; font-size: 9pt;")
+        self.volume_val_label.setObjectName("valueBadge")
         vol_header.addWidget(self.volume_val_label)
-        layout.addLayout(vol_header)
+        al.addLayout(vol_header)
 
         self.volume_slider = SafeSlider(Qt.Orientation.Horizontal)
         self.volume_slider.setRange(0, 100)
         self.volume_slider.setValue(80)
         self.volume_slider.valueChanged.connect(lambda v: self.volume_val_label.setText(f"{v}%"))
         self.volume_slider.sliderReleased.connect(self._send_volume)
-        layout.addWidget(self.volume_slider)
+        al.addWidget(self.volume_slider)
 
         self.volume_feedback = QLabel("")
         self.volume_feedback.setObjectName("instructionLabel")
         self.volume_feedback.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.volume_feedback.setVisible(False)
-        layout.addWidget(self.volume_feedback)
+        al.addWidget(self.volume_feedback)
 
-        # ── Brightness ──────────────────────────────────────────────────
+        al.addWidget(make_hairline_divider())
+
         bright_header = QHBoxLayout()
         bright_header.addWidget(self._make_field_label("Brightness"))
         bright_header.addStretch()
         self.brightness_val_label = QLabel("80%")
-        self.brightness_val_label.setStyleSheet(f"color: {self.theme_tokens["text_secondary"]}; font-weight: 600; font-size: 9pt;")
+        self.brightness_val_label.setObjectName("valueBadge")
         bright_header.addWidget(self.brightness_val_label)
-        layout.addLayout(bright_header)
+        al.addLayout(bright_header)
 
         self.brightness_slider = SafeSlider(Qt.Orientation.Horizontal)
         self.brightness_slider.setRange(0, 100)
         self.brightness_slider.setValue(80)
         self.brightness_slider.valueChanged.connect(lambda v: self.brightness_val_label.setText(f"{v}%"))
         self.brightness_slider.sliderReleased.connect(self._send_brightness)
-        layout.addWidget(self.brightness_slider)
+        al.addWidget(self.brightness_slider)
 
         self.brightness_feedback = QLabel("")
         self.brightness_feedback.setObjectName("instructionLabel")
         self.brightness_feedback.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.brightness_feedback.setVisible(False)
-        layout.addWidget(self.brightness_feedback)
+        al.addWidget(self.brightness_feedback)
 
-        # Separator
-        sep1 = QFrame()
-        sep1.setObjectName("separator")
-        sep1.setFrameShape(QFrame.Shape.HLine)
-        layout.addWidget(sep1)
+        layout.addWidget(audio_card)
 
-        # ── Timeouts ────────────────────────────────────────────────────
-        layout.addWidget(self._make_field_label("QR Screen Timeout (seconds)"))
+        # ── Timeouts Card ────────────────────────────────────────────────
+        to_card = InsetGroupedCard()
+        tl = QVBoxLayout(to_card)
+        tl.setContentsMargins(14, 12, 14, 12)
+        tl.setSpacing(8)
+
+        tl.addWidget(self._make_field_label("QR Screen Timeout (seconds)"))
         self.timeout_qr = QLineEdit("300")
-        layout.addWidget(self.timeout_qr)
+        tl.addWidget(self.timeout_qr)
 
-        layout.addWidget(self._make_field_label("Pass/Fail Screen Timeout (seconds)"))
+        tl.addWidget(self._make_field_label("Pass/Fail Screen Timeout (seconds)"))
         self.timeout_pf = QLineEdit("20")
-        layout.addWidget(self.timeout_pf)
+        tl.addWidget(self.timeout_pf)
 
-        self.btn_set_timeout = QPushButton("Set Timeouts")
-        self.btn_set_timeout.setIcon(_get_icon("hourglass_top"))
+        self.btn_set_timeout = CenteredPushButton("Set Timeouts")
+        self.btn_set_timeout.setIcon(_get_icon("hourglass_top", "#ffffff"))
         self.btn_set_timeout.setObjectName("primaryBtn")
+        self.btn_set_timeout.setFixedHeight(34)
         self.btn_set_timeout.clicked.connect(self._send_timeout)
-        layout.addWidget(self.btn_set_timeout)
+        tl.addWidget(self.btn_set_timeout)
 
         self.timeout_feedback = QLabel("")
         self.timeout_feedback.setObjectName("instructionLabel")
         self.timeout_feedback.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.timeout_feedback.setVisible(False)
-        layout.addWidget(self.timeout_feedback)
+        tl.addWidget(self.timeout_feedback)
 
-        # Separator
-        sep2 = QFrame()
-        sep2.setObjectName("separator")
-        sep2.setFrameShape(QFrame.Shape.HLine)
-        layout.addWidget(sep2)
+        layout.addWidget(to_card)
 
-        # ── Bluetooth ───────────────────────────────────────────────────
-        layout.addWidget(self._make_field_label("Bluetooth"))
-        ble_row = QHBoxLayout()
-        self.btn_ble_on = QPushButton("BLE ON")
-        self.btn_ble_on.setIcon(_get_icon("bluetooth"))
-        self.btn_ble_on.setObjectName("secondaryBtn")
-        self.btn_ble_on.clicked.connect(lambda: self._send_ble(True))
-        ble_row.addWidget(self.btn_ble_on)
+        # ── Bluetooth Card ───────────────────────────────────────────────
+        ble_card = InsetGroupedCard()
+        bl = QVBoxLayout(ble_card)
+        bl.setContentsMargins(14, 12, 14, 12)
+        bl.setSpacing(10)
 
-        self.btn_ble_off = QPushButton("BLE OFF")
-        self.btn_ble_off.setIcon(_get_icon("bluetooth_disabled"))
-        self.btn_ble_off.setObjectName("secondaryBtn")
-        self.btn_ble_off.clicked.connect(lambda: self._send_ble(False))
-        ble_row.addWidget(self.btn_ble_off)
-        layout.addLayout(ble_row)
+        ble_header_row = QHBoxLayout()
+        ble_header_row.setSpacing(8)
+        self.ble_icon_lbl = QLabel()
+        self.ble_icon_lbl.setFixedSize(16, 16)
+        ble_header_row.addWidget(self.ble_icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        # BLE PIN management row
+        self.ble_title_lbl = QLabel("Bluetooth")
+        self.ble_title_lbl.setObjectName("modeLabel")
+        ble_header_row.addWidget(self.ble_title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        ble_header_row.addStretch()
+
+        self.ble_segmented = SwiftSegmentedControl(["Off", "On"])
+        self.ble_segmented.set_theme(self._light_theme)
+        self.ble_segmented.setFixedWidth(120)
+        self.ble_segmented.currentIndexChanged.connect(self._on_ble_segmented_changed)
+        ble_header_row.addWidget(self.ble_segmented, 0, Qt.AlignmentFlag.AlignVCenter)
+        bl.addLayout(ble_header_row)
+
+        bl.addWidget(make_hairline_divider())
+
         ble_pin_row = QHBoxLayout()
-        self.btn_ble_change_pin = QPushButton("Change PIN")
-        self.btn_ble_change_pin.setIcon(_get_icon("key"))
+        ble_pin_row.setSpacing(8)
+        self.btn_ble_change_pin = CenteredPushButton("Change PIN")
+        self.btn_ble_change_pin.setIcon(_get_icon("key", str(c["text_primary"])))
+        self.btn_ble_change_pin.setIconSize(QSize(16, 16))
         self.btn_ble_change_pin.setObjectName("secondaryBtn")
+        self.btn_ble_change_pin.setFixedHeight(32)
         self.btn_ble_change_pin.clicked.connect(self._show_change_pin_dialog)
         ble_pin_row.addWidget(self.btn_ble_change_pin)
 
-        self.btn_ble_reset_pin = QPushButton("Reset PIN")
-        self.btn_ble_reset_pin.setIcon(_get_icon("lock_reset"))
+        self.btn_ble_reset_pin = CenteredPushButton("Reset PIN")
+        self.btn_ble_reset_pin.setIcon(_get_icon("lock_reset", str(c["text_primary"])))
+        self.btn_ble_reset_pin.setIconSize(QSize(16, 16))
         self.btn_ble_reset_pin.setObjectName("secondaryBtn")
+        self.btn_ble_reset_pin.setFixedHeight(32)
         self.btn_ble_reset_pin.clicked.connect(self._confirm_reset_pin)
         ble_pin_row.addWidget(self.btn_ble_reset_pin)
-        layout.addLayout(ble_pin_row)
+        bl.addLayout(ble_pin_row)
+
+        self._update_ble_buttons_style(False)
 
         self.ble_feedback = QLabel("")
         self.ble_feedback.setObjectName("instructionLabel")
         self.ble_feedback.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.ble_feedback.setVisible(False)
-        layout.addWidget(self.ble_feedback)
+        bl.addWidget(self.ble_feedback)
 
-        # Separator
-        sep3 = QFrame()
-        sep3.setObjectName("separator")
-        sep3.setFrameShape(QFrame.Shape.HLine)
-        layout.addWidget(sep3)
+        layout.addWidget(ble_card)
 
-        # ── Language Firmware ───────────────────────────────────────────
-        layout.addWidget(self._make_field_label("Language Firmware Update"))
+        # ── Language Firmware Card ───────────────────────────────────────
+        lang_card = InsetGroupedCard()
+        ll = QVBoxLayout(lang_card)
+        ll.setContentsMargins(14, 12, 14, 12)
+        ll.setSpacing(8)
+
+        ll.addWidget(self._make_field_label("Language Firmware Update"))
         self.language_dropdown = SafeComboBox()
-        self.language_dropdown.addItem("Loading languages...")
+        self.language_dropdown.addItem("Loading languages…")
         self.language_dropdown.setEnabled(False)
-        layout.addWidget(self.language_dropdown)
+        ll.addWidget(self.language_dropdown)
 
-        layout.addSpacing(12)
-        self.btn_update_language = QPushButton("Download Language Firmware")
-        self.btn_update_language.setIcon(_get_icon("download"))
+        self.btn_update_language = CenteredPushButton("Download Language Firmware")
+        self.btn_update_language.setIcon(_get_icon("download", str(c["text_primary"])))
         self.btn_update_language.setObjectName("secondaryBtn")
+        self.btn_update_language.setFixedHeight(32)
         self.btn_update_language.clicked.connect(self._open_language_update_page)
         self.btn_update_language.setEnabled(False)
-        layout.addWidget(self.btn_update_language)
+        ll.addWidget(self.btn_update_language)
 
-        # Separator
-        sep4 = QFrame()
-        sep4.setObjectName("separator")
-        sep4.setFrameShape(QFrame.Shape.HLine)
-        layout.addWidget(sep4)
+        layout.addWidget(lang_card)
 
-        # ── Buzzer (B30/B32 only) ───────────────────────────────────────
-        self.buzzer_section_label = self._make_field_label("Buzzer (B30/B32 only)")
-        layout.addWidget(self.buzzer_section_label)
-
-        self.buzzer_container = QWidget()
+        # ── Buzzer Card (B30/B32 only) ───────────────────────────────────
+        self.buzzer_container = InsetGroupedCard()
         buzzer_inner = QVBoxLayout(self.buzzer_container)
-        buzzer_inner.setContentsMargins(0, 0, 0, 0)
+        buzzer_inner.setContentsMargins(14, 12, 14, 12)
         buzzer_inner.setSpacing(8)
 
+        self.buzzer_section_label = self._make_field_label("Buzzer (B30/B32 only)")
+        buzzer_inner.addWidget(self.buzzer_section_label)
+
         buzzer_row = QHBoxLayout()
-        self.btn_buzzer_on = QPushButton("Enable")
-        self.btn_buzzer_on.setIcon(_get_icon("notifications"))
+        buzzer_row.setSpacing(8)
+        self.btn_buzzer_on = CenteredPushButton("Enable")
+        self.btn_buzzer_on.setIcon(_get_icon("notifications", str(c["text_primary"])))
         self.btn_buzzer_on.setObjectName("secondaryBtn")
+        self.btn_buzzer_on.setFixedHeight(32)
         self.btn_buzzer_on.clicked.connect(self._send_buzzer_on)
         buzzer_row.addWidget(self.btn_buzzer_on)
 
-        self.btn_buzzer_off = QPushButton("Disable")
-        self.btn_buzzer_off.setIcon(_get_icon("notifications_off"))
+        self.btn_buzzer_off = CenteredPushButton("Disable")
+        self.btn_buzzer_off.setIcon(_get_icon("notifications_off", str(c["text_primary"])))
         self.btn_buzzer_off.setObjectName("secondaryBtn")
+        self.btn_buzzer_off.setFixedHeight(32)
         self.btn_buzzer_off.clicked.connect(self._send_buzzer_off)
         buzzer_row.addWidget(self.btn_buzzer_off)
         buzzer_inner.addLayout(buzzer_row)
@@ -857,95 +1088,124 @@ class TrayFlyout(QWidget):
 
         layout.addWidget(self.buzzer_container)
 
-        # Separator for Logs
-        sep5 = QFrame()
-        sep5.setObjectName("separator")
-        sep5.setFrameShape(QFrame.Shape.HLine)
-        layout.addWidget(sep5)
+        # ── Application Logs Card ────────────────────────────────────────
+        logs_card = InsetGroupedCard()
+        log_l = QVBoxLayout(logs_card)
+        log_l.setContentsMargins(14, 12, 14, 12)
+        log_l.setSpacing(8)
 
-        # Application Logs Section
-        layout.addWidget(self._make_field_label("Application Logs"))
+        log_l.addWidget(self._make_field_label("Application Logs"))
 
         log_btn_row = QHBoxLayout()
-        self.btn_open_log = QPushButton("Open Log File")
-        self.btn_open_log.setIcon(_get_icon("folder_open"))
+        log_btn_row.setSpacing(8)
+        self.btn_open_log = CenteredPushButton("Open Log File")
+        self.btn_open_log.setIcon(_get_icon("folder_open", str(c["text_primary"])))
         self.btn_open_log.setObjectName("secondaryBtn")
+        self.btn_open_log.setFixedHeight(32)
         self.btn_open_log.clicked.connect(self._open_log_file)
         log_btn_row.addWidget(self.btn_open_log)
 
-        self.btn_refresh_log = QPushButton("Refresh Logs")
-        self.btn_refresh_log.setIcon(_get_icon("refresh"))
+        self.btn_refresh_log = CenteredPushButton("Refresh Logs")
+        self.btn_refresh_log.setIcon(_get_icon("refresh", str(c["text_primary"])))
         self.btn_refresh_log.setObjectName("secondaryBtn")
+        self.btn_refresh_log.setFixedHeight(32)
         self.btn_refresh_log.clicked.connect(self._refresh_logs)
         log_btn_row.addWidget(self.btn_refresh_log)
-        layout.addLayout(log_btn_row)
+        log_l.addLayout(log_btn_row)
 
         self.log_display = QTextEdit()
         self.log_display.setObjectName("logDisplay")
         self.log_display.setReadOnly(True)
         self.log_display.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self.log_display.setMinimumHeight(120)
-        layout.addWidget(self.log_display)
+        self.log_display.setMinimumHeight(110)
+        log_l.addWidget(self.log_display)
 
+        layout.addWidget(logs_card)
         self.stack.addWidget(page)
 
     def _build_page_quick(self):
+        c = self.theme_tokens
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(10)
 
-        # Row 1: Display State
-        row1 = QHBoxLayout()
-        self.btn_idle = QPushButton("IDLE")
-        self.btn_idle.setIcon(_get_icon("bedtime"))
+        # Display & Payment Actions Card
+        actions_card = InsetGroupedCard()
+        al = QVBoxLayout(actions_card)
+        al.setContentsMargins(12, 12, 12, 12)
+        al.setSpacing(8)
+
+        grid = QGridLayout()
+        grid.setSpacing(8)
+
+        self.btn_idle = CenteredPushButton("IDLE")
+        self.btn_idle.setIcon(_get_icon("bedtime", str(c["text_secondary"])))
         self.btn_idle.setObjectName("secondaryBtn")
+        self.btn_idle.setFixedHeight(34)
         self.btn_idle.clicked.connect(self._quick_send_idle)
-        row1.addWidget(self.btn_idle)
+        grid.addWidget(self.btn_idle, 0, 0)
 
-        self.btn_wake = QPushButton("WAKE")
-        self.btn_wake.setIcon(_get_icon("light_mode"))
+        self.btn_wake = CenteredPushButton("WAKE")
+        self.btn_wake.setIcon(_get_icon("light_mode", str(c["text_secondary"])))
         self.btn_wake.setObjectName("secondaryBtn")
+        self.btn_wake.setFixedHeight(34)
         self.btn_wake.clicked.connect(self._quick_send_wake)
-        row1.addWidget(self.btn_wake)
-        layout.addLayout(row1)
+        grid.addWidget(self.btn_wake, 0, 1)
 
-        # Row 2: Transaction Responses
-        row2 = QHBoxLayout()
-        self.btn_quick_wait = QPushButton("WAIT")
-        self.btn_quick_wait.setIcon(_get_icon("hourglass_top"))
+        self.btn_quick_wait = CenteredPushButton("WAIT")
+        self.btn_quick_wait.setIcon(_get_icon("hourglass_top", str(c["text_secondary"])))
         self.btn_quick_wait.setObjectName("secondaryBtn")
+        self.btn_quick_wait.setFixedHeight(34)
         self.btn_quick_wait.clicked.connect(self._quick_send_wait)
-        row2.addWidget(self.btn_quick_wait)
+        grid.addWidget(self.btn_quick_wait, 1, 0)
 
-        self.btn_quick_pass = QPushButton("PASS")
-        self.btn_quick_pass.setIcon(_get_icon("check_circle"))
+        self.btn_quick_pass = CenteredPushButton("PASS")
+        self.btn_quick_pass.setIcon(_get_icon("check_circle", str(c["text_secondary"])))
         self.btn_quick_pass.setObjectName("secondaryBtn")
+        self.btn_quick_pass.setFixedHeight(34)
         self.btn_quick_pass.clicked.connect(self._quick_send_pass)
-        row2.addWidget(self.btn_quick_pass)
-        layout.addLayout(row2)
+        grid.addWidget(self.btn_quick_pass, 1, 1)
 
-        # Payment Action
-        self.btn_quick_qr = QPushButton("Send QR")
-        self.btn_quick_qr.setIcon(_get_icon("qr_code_2"))
-        self.btn_quick_qr.setObjectName("secondaryBtn")
+        al.addLayout(grid)
+
+        self.btn_quick_qr = CenteredPushButton("Send QR")
+        self.btn_quick_qr.setIcon(_get_icon("qr_code_2", "#ffffff"))
+        self.btn_quick_qr.setObjectName("primaryBtn")
+        self.btn_quick_qr.setFixedHeight(36)
         self.btn_quick_qr.clicked.connect(self._send_qr)
-        layout.addWidget(self.btn_quick_qr)
+        al.addWidget(self.btn_quick_qr)
 
-        # Row 3: Maintenance / Hardware Controls
+        layout.addWidget(actions_card)
+
+        # Maintenance Card
+        maint_card = InsetGroupedCard()
+        ml = QVBoxLayout(maint_card)
+        ml.setContentsMargins(12, 10, 12, 12)
+        ml.setSpacing(8)
+
+        maint_lbl = QLabel("Maintenance")
+        maint_lbl.setStyleSheet(f"color: {c['text_muted']}; font-size: 8.5pt; font-weight: 600;")
+        ml.addWidget(maint_lbl)
+
         row3 = QHBoxLayout()
-        self.btn_restart = QPushButton("RESTART")
-        self.btn_restart.setIcon(_get_icon("restart_alt"))
-        self.btn_restart.setObjectName("warningBtn")
+        row3.setSpacing(8)
+        self.btn_restart = CenteredPushButton("Restart")
+        self.btn_restart.setIcon(_get_icon("restart_alt", str(c["text_secondary"])))
+        self.btn_restart.setObjectName("secondaryBtn")
+        self.btn_restart.setFixedHeight(34)
         self.btn_restart.clicked.connect(self._quick_send_restart)
         row3.addWidget(self.btn_restart)
 
-        self.btn_format = QPushButton("FORMAT")
-        self.btn_format.setIcon(_get_icon("delete_forever"))
+        self.btn_format = CenteredPushButton("Format")
+        self.btn_format.setIcon(_get_icon("delete_forever", str(c["danger_text"])))
         self.btn_format.setObjectName("dangerBtn")
+        self.btn_format.setFixedHeight(34)
         self.btn_format.clicked.connect(self._quick_send_format)
         row3.addWidget(self.btn_format)
-        layout.addLayout(row3)
+        ml.addLayout(row3)
+
+        layout.addWidget(maint_card)
 
         self.quick_feedback = QLabel("")
         self.quick_feedback.setObjectName("instructionLabel")
@@ -957,19 +1217,32 @@ class TrayFlyout(QWidget):
 
     # ── Page switching ───────────────────────────────────────────────────
 
-    def _switch_page(self, index):
+    def _switch_page(self, index: int, animate: bool = True):
         for i in range(self.stack.count()):
             self.stack.widget(i).setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        self.stack.widget(index).setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        
+        target = self.stack.widget(index)
+        target.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         self.stack.setCurrentIndex(index)
-        
-        QApplication.processEvents()
-        if hasattr(self, 'scroll_content'):
-            ideal_h = self.scroll_content.sizeHint().height()
-            self.resize(self.width(), min(ideal_h, self.maximumHeight()))
+        self.stack.updateGeometry()
+
+        if animate and self.isVisible():
+            eff = target.graphicsEffect()
+            if not isinstance(eff, QGraphicsOpacityEffect):
+                eff = QGraphicsOpacityEffect(target)
+                target.setGraphicsEffect(eff)
+            anim = QPropertyAnimation(eff, b"opacity", self)
+            anim.setDuration(170)
+            anim.setStartValue(0.35)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.finished.connect(lambda w=target: w.setGraphicsEffect(None) if not getattr(self, "_disposed", False) else None)
+            self._page_anim = anim
+            anim.start()
         else:
-            self.adjustSize()
+            target.setGraphicsEffect(None)
+
+        QApplication.processEvents()
+        self._adjust_window_size()
         self._clear_all_focus()
 
     # ── Command logic ────────────────────────────────────────────────────
@@ -980,7 +1253,7 @@ class TrayFlyout(QWidget):
             self.status_field2.setText("Payment successful")
         elif "WAIT" in choice:
             self.status_field1.setText("Rs. 560.50")
-            self.status_field2.setText("Please wait...")
+            self.status_field2.setText("Please wait...")  # device payload: ASCII only
         elif "FAIL" in choice:
             self.status_field1.setText("Rs. 560.50")
             self.status_field2.setText("Payment Failed")
@@ -991,79 +1264,209 @@ class TrayFlyout(QWidget):
             self.status_field1.setText("Important")
             self.status_field2.setText("Keep device connected")
 
-    def _send_status(self):
+    # ── Device worker ────────────────────────────────────────────────────
+
+    def _run_device_task(
+        self,
+        work: Callable[[], object],
+        on_done: Callable[[object], None] | None = None,
+        controls: Iterable[QWidget | None] = (),
+    ) -> Future | None:
+        """Run *work* on the device worker thread and hand its result to *on_done* on the GUI thread.
+
+        Every widget in *controls* stays disabled until the result is delivered, so a
+        request cannot be resubmitted while it is in flight. An exception raised by
+        *work* is logged and delivered as ``{"success": False, "error": str(exc)}``.
+        """
+        if getattr(self, "_disposed", False):
+            return None
+        held = tuple(w for w in controls if w is not None)
+        for widget in held:
+            widget.setEnabled(False)
+
+        def _job():
+            try:
+                result = work()
+            except Exception as exc:
+                logger.exception("Device task failed")
+                result = {"success": False, "response": None, "error": str(exc)}
+            if getattr(self, "_disposed", False):
+                return
+            try:
+                self.device_task_finished.emit(on_done, held, result)
+            except RuntimeError:
+                pass  # flyout already deleted
+
+        try:
+            return self._device_executor.submit(_job)
+        except RuntimeError:  # executor shut down during teardown
+            for widget in held:
+                widget.setEnabled(True)
+            return None
+
+    @pyqtSlot(object, object, object)
+    def _on_device_task_finished(self, on_done, controls, result):
+        if getattr(self, "_disposed", False):
+            return
+        for widget in controls:
+            widget.setEnabled(True)
+        if on_done is not None:
+            on_done(result)
+
+    def _send_device_command(self, work: Callable[[], dict], feedback_label: QLabel, success_text: str, control=None):
+        """Run a device call off the GUI thread and report its outcome on *feedback_label*."""
+        self._run_device_task(
+            work,
+            lambda res: self._handle_command_result(res, feedback_label, success_text),
+            controls=(control,),
+        )
+
+    def _status_frame(self) -> str:
         cmd = self.status_type.currentText().split()[0]
-        res = self.device.send_command(f"{cmd}**{self.status_field1.text()}**{self.status_field2.text()}")
-        self._handle_command_result(res, self.status_feedback, "✓ Status screen sent")
+        return f"{cmd}**{self.status_field1.text()}**{self.status_field2.text()}"
+
+    def _send_status(self):
+        frame = self._status_frame()
+        self._send_device_command(
+            lambda: self.device.send_command(frame), self.status_feedback, "Status screen sent", self.btn_send_status
+        )
 
     def _quick_send_wait(self):
         index = self.status_type.findText("WAIT", Qt.MatchFlag.MatchContains)
         if index >= 0:
             self.status_type.setCurrentIndex(index)
-        cmd = self.status_type.currentText().split()[0]
-        res = self.device.send_command(f"{cmd}**{self.status_field1.text()}**{self.status_field2.text()}")
-        self._handle_command_result(res, self.quick_feedback, "✓ Wait screen sent")
+        frame = self._status_frame()
+        self._send_device_command(
+            lambda: self.device.send_command(frame), self.quick_feedback, "Wait screen sent", self.btn_quick_wait
+        )
 
     def _quick_send_pass(self):
         index = self.status_type.findText("PASS", Qt.MatchFlag.MatchContains)
         if index >= 0:
             self.status_type.setCurrentIndex(index)
-        cmd = self.status_type.currentText().split()[0]
-        res = self.device.send_command(f"{cmd}**{self.status_field1.text()}**{self.status_field2.text()}")
-        self._handle_command_result(res, self.quick_feedback, "✓ Pass screen sent")
+        frame = self._status_frame()
+        self._send_device_command(
+            lambda: self.device.send_command(frame), self.quick_feedback, "Pass screen sent", self.btn_quick_pass
+        )
 
     def _quick_send_idle(self):
-        res = self.device.send_command("IDLE")
-        self._handle_command_result(res, self.quick_feedback, "✓ Device set to IDLE")
+        self._send_device_command(
+            lambda: self.device.send_command("IDLE"), self.quick_feedback, "Device set to IDLE", self.btn_idle
+        )
 
     def _quick_send_wake(self):
-        res = self.device.send_command("WAKE")
-        self._handle_command_result(res, self.quick_feedback, "✓ Device woken up")
+        self._send_device_command(
+            lambda: self.device.send_command("WAKE"), self.quick_feedback, "Device woken up", self.btn_wake
+        )
 
     def _quick_send_restart(self):
-        res = self.device.send_command("RESET")
-        self._handle_command_result(res, self.quick_feedback, "✓ Device restarting...")
+        self._send_device_command(
+            lambda: self.device.send_command("RESET"), self.quick_feedback, "Device restarting…", self.btn_restart
+        )
 
     def _quick_send_format(self):
-        res = self.device.send_command("FORMAT")
-        self._handle_command_result(res, self.quick_feedback, "✓ Device format command sent")
+        prompt = ModernPromptDialog(
+            parent=self,
+            title="Format Device Flash",
+            headline_text="Format Device Flash",
+            info_text="Erase stored images and reset flash storage?",
+            yes_text="Format Device",
+            no_text="Cancel",
+        )
+        prompt.exec()
+        accepted = prompt.is_accepted
+        prompt.deleteLater()
+        if not accepted:
+            return
+        self._send_device_command(
+            lambda: self.device.send_command("FORMAT"), self.quick_feedback, "Format command sent", self.btn_format
+        )
 
     def _send_qr(self):
-        res = self.device.send_command(
+        frame = (
             f"QR**{self.qr_amount.text()}**{self.qr_scan_text.text()}"
             f"**{self.qr_payload.toPlainText().strip()}"
         )
-        sender = self.sender()
-        if sender == self.btn_quick_qr:
-            self._handle_command_result(res, self.quick_feedback, "✓ QR screen sent")
+        if self.sender() == self.btn_quick_qr:
+            feedback, control = self.quick_feedback, self.btn_quick_qr
         else:
-            self._handle_command_result(res, self.qr_feedback, "✓ QR screen sent")
+            feedback, control = self.qr_feedback, self.btn_send_qr
+        self._send_device_command(lambda: self.device.send_command(frame), feedback, "QR screen sent", control)
 
     def _send_text(self):
-        res = self.device.send_command(
+        frame = (
             f"TEXT**{self.text_title.text()}**{self.text_subtitle.text()}"
             f"**{self.text_msg.toPlainText().strip()}"
         )
-        self._handle_command_result(res, self.text_feedback, "✓ Text screen sent")
+        self._send_device_command(
+            lambda: self.device.send_command(frame), self.text_feedback, "Text screen sent", self.btn_send_text
+        )
+
+    def _open_centered_image_dialog(self, title: str) -> str:
+        """Open the OS file picker and center its dialog window on Windows over this panel."""
+        if os.name == "nt":
+            target_center = self.frameGeometry().center()
+
+            def _center_native_modal():
+                try:
+                    import ctypes
+                    import ctypes.wintypes as wt
+
+                    u32 = ctypes.windll.user32
+                    hwnd = u32.GetForegroundWindow()
+                    if not hwnd:
+                        return
+                    pid = wt.DWORD()
+                    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if pid.value != os.getpid() or hwnd == int(self.winId()):
+                        return
+                    rect = wt.RECT()
+                    if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                        dw = rect.right - rect.left
+                        dh = rect.bottom - rect.top
+                        screen = QGuiApplication.screenAt(target_center) or QGuiApplication.primaryScreen()
+                        avail = screen.availableGeometry() if screen else None
+                        nx = target_center.x() - dw // 2
+                        ny = target_center.y() - dh // 2
+                        if avail is not None:
+                            nx = max(avail.left() + 8, min(nx, avail.right() - dw - 8))
+                            ny = max(avail.top() + 8, min(ny, avail.bottom() - dh - 8))
+                        u32.SetWindowPos(hwnd, 0, nx, ny, 0, 0, 0x0001 | 0x0004)
+                except Exception:
+                    pass
+
+            QTimer.singleShot(45, _center_native_modal)
+
+        path, _ = QFileDialog.getOpenFileName(self, title, "", "Images (*.jpg *.jpeg *.png)")
+        return path
 
     def _select_preview_image(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Select Preview Image", "", "Images (*.jpg *.jpeg *.png)")
+        path = self._open_centered_image_dialog("Select Preview Image")
         if path:
             self.preview_file_path = path
             self.preview_label.setText(os.path.basename(path))
-            self.preview_label.setStyleSheet(f"color: {self.theme_tokens["text_secondary"]};")
-            
+            self.preview_label.setStyleSheet(f"color: {self.theme_tokens['text_secondary']};")
+
             pixmap = QPixmap(path)
             if not pixmap.isNull():
-                self.preview_image_preview.setPixmap(pixmap.scaled(
-                    self.preview_image_preview.width() - 4,
-                    self.preview_image_preview.height() - 4,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation
-                ))
-            
+                self.preview_image_preview.setPixmap(
+                    pixmap.scaled(
+                        self.preview_image_preview.width() - 4,
+                        self.preview_image_preview.height() - 4,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+
             if self.device.connected:
                 self.btn_upload_preview.setEnabled(True)
+
+    @staticmethod
+    def _resolve_upload_dimensions(combo) -> tuple[int, int]:
+        """Resolve target pixel dimensions (width, height) from a screen-size selector."""
+        size_text = combo.currentText() if hasattr(combo, "currentText") else str(combo or "")
+        fallback_index = combo.currentIndex() if hasattr(combo, "currentIndex") else 0
+        return resolve_screen_dimensions(size_text, fallback_index=fallback_index)
 
     def _upload_preview_image(self):
         if not self.preview_file_path:
@@ -1071,54 +1474,40 @@ class TrayFlyout(QWidget):
         self.btn_upload_preview.setEnabled(False)
         self.btn_upload_preview.setText("Uploading…")
 
-        size_text = self.preview_size.currentText()
-        width, height = (320, 480) if "3.5" in size_text else (240, 320)
+        width, height = self._resolve_upload_dimensions(self.preview_size)
 
         def _work():
             try:
-                with open(self.preview_file_path, "rb") as f:
-                    raw = f.read()
-                img = Image.open(io.BytesIO(raw))
-                if img.mode != "RGB":
-                    img = img.convert("RGB")
-                img = img.resize((width, height), Image.Resampling.LANCZOS)
-
-                quality, jpeg_data = 95, b""
-                while quality > 5:
-                    buf = io.BytesIO()
-                    img.save(buf, format="JPEG", quality=quality, optimize=False)
-                    jpeg_data = buf.getvalue()
-                    if len(jpeg_data) <= 30 * 1024:
-                        break
-                    quality -= 5
-
+                jpeg_data = prepare_device_jpeg(self.preview_file_path, width, height)
                 res = self.device.upload_image(jpeg_data)
                 if res.get("success"):
-                    self.upload_status_updated.emit("✓ Preview loaded on device", "#16a34a", True)
+                    self.upload_status_updated.emit("Preview loaded on device", str(self.theme_tokens["success_text"]), True)
                 else:
-                    self.upload_status_updated.emit(f"Error: {res.get('error', '?')}", "#dc2626", True)
+                    self.upload_status_updated.emit(f"Error: {res.get('error', '?')}", str(self.theme_tokens["danger_text"]), True)
             except Exception as e:
                 logger.error(f"Preview image error: {e}")
-                self.upload_status_updated.emit("Processing error", "#dc2626", True)
+                self.upload_status_updated.emit("Processing error", str(self.theme_tokens["danger_text"]), True)
 
         threading.Thread(target=_work, daemon=True).start()
 
     def _select_wallpaper(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Select Wallpaper Image", "", "Images (*.jpg *.jpeg *.png)")
+        path = self._open_centered_image_dialog("Select Wallpaper Image")
         if path:
             self.wallpaper_file_path = path
             self.wallpaper_label.setText(os.path.basename(path))
-            self.wallpaper_label.setStyleSheet(f"color: {self.theme_tokens["text_secondary"]};")
-            
+            self.wallpaper_label.setStyleSheet(f"color: {self.theme_tokens['text_secondary']};")
+
             pixmap = QPixmap(path)
             if not pixmap.isNull():
-                self.wallpaper_preview.setPixmap(pixmap.scaled(
-                    self.wallpaper_preview.width() - 4,
-                    self.wallpaper_preview.height() - 4,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation
-                ))
-            
+                self.wallpaper_preview.setPixmap(
+                    pixmap.scaled(
+                        self.wallpaper_preview.width() - 4,
+                        self.wallpaper_preview.height() - 4,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+
             if self.device.connected:
                 self.btn_upload_wallpaper.setEnabled(True)
 
@@ -1126,61 +1515,49 @@ class TrayFlyout(QWidget):
         if not self.wallpaper_file_path:
             return
         self.btn_upload_wallpaper.setEnabled(False)
-        self.btn_upload_wallpaper.setText("Uploading…")
+        self.btn_upload_wallpaper.setText("Uploading… 0%")
 
-        size_text = self.wallpaper_size.currentText()
-        width, height = (320, 480) if "3.5" in size_text else (240, 320)
+        width, height = self._resolve_upload_dimensions(self.wallpaper_size)
         slot2 = self.wallpaper_slot.currentIndex() == 1
 
         def _work():
             try:
-                with open(self.wallpaper_file_path, "rb") as f:
-                    raw = f.read()
-                img = Image.open(io.BytesIO(raw))
-                if img.mode != "RGB":
-                    img = img.convert("RGB")
-                img = img.resize((width, height), Image.Resampling.LANCZOS)
+                jpeg_data = prepare_device_jpeg(self.wallpaper_file_path, width, height)
 
-                quality, jpeg_data = 95, b""
-                while quality > 5:
-                    buf = io.BytesIO()
-                    img.save(buf, format="JPEG", quality=quality, optimize=False)
-                    jpeg_data = buf.getvalue()
-                    if len(jpeg_data) <= 30 * 1024:
-                        break
-                    quality -= 5
+                def _on_progress(sent: int, total: int):
+                    if total > 0:
+                        pct = max(0, min(100, int(sent * 100 / total)))
+                        self.wallpaper_progress_updated.emit(pct)
 
-                res = self.device.upload_wallpaper(jpeg_data, slot2=slot2)
+                try:
+                    res = self.device.upload_wallpaper(jpeg_data, slot2=slot2, progress_callback=_on_progress)
+                except TypeError:
+                    res = self.device.upload_wallpaper(jpeg_data, slot2=slot2)
+
                 if res.get("success"):
-                    self.wallpaper_upload_status_updated.emit("✓ Wallpaper saved to device", "#16a34a", True)
+                    self.wallpaper_upload_status_updated.emit("Wallpaper saved to device", str(self.theme_tokens["success_text"]), True)
                 else:
-                    self.wallpaper_upload_status_updated.emit(f"Error: {res.get('error', '?')}", "#dc2626", True)
+                    self.wallpaper_upload_status_updated.emit(f"Error: {res.get('error', '?')}", str(self.theme_tokens["danger_text"]), True)
             except Exception as e:
                 logger.error(f"Wallpaper image error: {e}")
-                self.wallpaper_upload_status_updated.emit("Processing error", "#dc2626", True)
+                self.wallpaper_upload_status_updated.emit("Processing error", str(self.theme_tokens["danger_text"]), True)
 
         threading.Thread(target=_work, daemon=True).start()
 
     def _on_idle_mode_change(self, index):
         """Show/hide fields based on selected idle mode."""
-        # Modes: 0=SLEEP_WAKE, 1=SINGLE, 2=CYCLE, 3=SLEEP
-        is_sleep_wake = (index == 0)
-        is_single = (index == 1)
-        is_cycle = (index == 2)
-        is_sleep = (index == 3)
-        is_sleep_wake = (index == 0)
+        is_sleep_wake = index == 0
+        is_cycle = index == 2
+        is_sleep = index == 3
 
-        # Image name — shown for ALL modes
         self.idle_img1_label.setVisible(True)
         self.idle_img1.setVisible(True)
 
-        # Sleep/Wake durations — only SLEEP_WAKE and SLEEP
         self.idle_sleep_sec_label.setVisible(is_sleep_wake or is_sleep)
         self.idle_sleep_sec.setVisible(is_sleep_wake or is_sleep)
         self.idle_wake_sec_label.setVisible(is_sleep_wake)
         self.idle_wake_sec.setVisible(is_sleep_wake)
 
-        # Second image + durations — only CYCLE
         self.idle_img2_label.setVisible(is_cycle)
         self.idle_img2.setVisible(is_cycle)
         self.idle_time1_sec_label.setVisible(is_cycle)
@@ -1189,19 +1566,14 @@ class TrayFlyout(QWidget):
         self.idle_time2_sec.setVisible(is_cycle)
 
         QApplication.processEvents()
-        if hasattr(self, 'scroll_content'):
-            ideal_h = self.scroll_content.sizeHint().height()
-            self.resize(self.width(), min(ideal_h, self.maximumHeight()))
-        else:
-            self.adjustSize()
+        self._adjust_window_size()
 
     def _send_idle_mode(self):
-        """Send the selected idle mode command."""
         index = self.idle_mode_dropdown.currentIndex()
         img1 = self.idle_img1.currentText()
-        res = None
+        work = None
 
-        if index == 0:  # SLEEP_WAKE
+        if index == 0:
             try:
                 wake_sec = int(self.idle_wake_sec.text())
                 sleep_sec = int(self.idle_sleep_sec.text())
@@ -1210,18 +1582,18 @@ class TrayFlyout(QWidget):
             if sleep_sec < 30:
                 sleep_sec = 30
                 self.idle_sleep_sec.setText(str(sleep_sec))
-            res = self.device.set_idle_sleep_wake(img1, sleep_sec * 1000, wake_sec * 1000)
-        elif index == 1:  # SINGLE
-            res = self.device.set_idle_single(img1)
-        elif index == 2:  # CYCLE
+            work = lambda: self.device.set_idle_sleep_wake(img1, sleep_sec * 1000, wake_sec * 1000)  # noqa: E731
+        elif index == 1:
+            work = lambda: self.device.set_idle_single(img1)  # noqa: E731
+        elif index == 2:
             img2 = self.idle_img2.currentText()
             try:
                 time1_sec = int(self.idle_time1_sec.text())
                 time2_sec = int(self.idle_time2_sec.text())
             except ValueError:
                 time1_sec, time2_sec = 60, 60
-            res = self.device.set_idle_cycle(img1, time1_sec * 1000, img2, time2_sec * 1000)
-        elif index == 3:  # SLEEP
+            work = lambda: self.device.set_idle_cycle(img1, time1_sec * 1000, img2, time2_sec * 1000)  # noqa: E731
+        elif index == 3:
             try:
                 sleep_sec = int(self.idle_sleep_sec.text())
             except ValueError:
@@ -1229,223 +1601,167 @@ class TrayFlyout(QWidget):
             if sleep_sec < 30:
                 sleep_sec = 30
                 self.idle_sleep_sec.setText(str(sleep_sec))
-            res = self.device.set_idle_sleep(img1, sleep_sec * 1000)
-        
-        if res:
-            self._handle_command_result(res, self.idle_mode_feedback, "✓ Idle mode set")
+            work = lambda: self.device.set_idle_sleep(img1, sleep_sec * 1000)  # noqa: E731
+
+        if work is not None:
+            self._send_device_command(work, self.idle_mode_feedback, "Idle mode set", self.btn_set_idle)
 
     def _send_timeout(self):
-        """Send the timeout command."""
         try:
             qr_sec = int(self.timeout_qr.text())
             pf_sec = int(self.timeout_pf.text())
         except ValueError:
             qr_sec, pf_sec = 300, 20
-        res = self.device.set_timeout(qr_sec * 1000, pf_sec * 1000)
-        self._handle_command_result(res, self.timeout_feedback, "✓ Timeouts updated")
+        self._send_device_command(
+            lambda: self.device.set_timeout(qr_sec * 1000, pf_sec * 1000),
+            self.timeout_feedback,
+            "Timeouts updated",
+            self.btn_set_timeout,
+        )
 
     def _send_buzzer_on(self):
-        res = self.device.activate_buzzer(1)
-        self._handle_command_result(res, self.buzzer_feedback, "✓ Buzzer enabled")
+        self._send_device_command(
+            lambda: self.device.activate_buzzer(1), self.buzzer_feedback, "Buzzer enabled", self.btn_buzzer_on
+        )
 
     def _send_buzzer_off(self):
-        res = self.device.activate_buzzer(0)
-        self._handle_command_result(res, self.buzzer_feedback, "✓ Buzzer disabled")
+        self._send_device_command(
+            lambda: self.device.activate_buzzer(0), self.buzzer_feedback, "Buzzer disabled", self.btn_buzzer_off
+        )
 
     def _send_volume(self):
         val = self.volume_slider.value()
-        res = self.device.set_volume(val)
-        self._handle_command_result(res, self.volume_feedback, f"✓ Volume set to {val}%")
+        self._send_device_command(
+            lambda: self.device.set_volume(val), self.volume_feedback, f"Volume set to {val}%", self.volume_slider
+        )
 
     def _send_brightness(self):
         val = self.brightness_slider.value()
-        res = self.device.set_brightness(val)
-        self._handle_command_result(res, self.brightness_feedback, f"✓ Brightness set to {val}%")
+        self._send_device_command(
+            lambda: self.device.set_brightness(val),
+            self.brightness_feedback,
+            f"Brightness set to {val}%",
+            self.brightness_slider,
+        )
+
+    def _on_ble_segmented_changed(self, index: int):
+        self._send_ble(index == 1)
 
     def _send_ble(self, enabled: bool):
-        res = self.device.set_ble(enabled)
         label = "ON" if enabled else "OFF"
-        self._handle_command_result(res, self.ble_feedback, f"✓ Bluetooth {label}")
-        if res.get("success"):
-            self._update_ble_buttons_style(enabled)
 
-    def _parse_get_idle(self, response: str) -> dict:
-        result = {}
-        if not response:
-            return result
-        try:
-            parts = response.split(",")
-            for part in parts:
-                if ":" in part:
-                    k, v = part.split(":", 1)
-                    result[k.strip().lower()] = v.strip()
-                elif "=" in part:
-                    k, v = part.split("=", 1)
-                    result[k.strip().lower()] = v.strip()
-        except Exception as e:
-            logger.error(f"Error parsing GET_IDLE response {response!r}: {e}")
-        return result
+        def _done(res):
+            self._handle_command_result(res, self.ble_feedback, f"Bluetooth {label}")
+            if res.get("success"):
+                self._ble_is_on = enabled
+                self._update_ble_buttons_style(enabled)
+
+        self._run_device_task(lambda: self.device.set_ble(enabled), _done, controls=(self.ble_segmented,))
 
     def _query_device_settings(self):
-        """Query settings from the device in a background thread."""
-        if not self.device.connected:
+        """Read volume, brightness, BLE and idle state on the worker and apply them to the controls."""
+        if getattr(self, "_disposed", False) or not self.device.connected:
             return
-        
-        settings = {}
-        
-        # 1. Volume
-        res_vol = self.device.get_volume()
-        if res_vol.get("success") and res_vol.get("response"):
-            resp = res_vol["response"]
-            if "**" in resp:
-                try:
-                    settings["volume"] = int(resp.split("**")[1])
-                except ValueError:
-                    pass
-        
-        # 2. Brightness
-        res_bright = self.device.get_brightness()
-        if res_bright.get("success") and res_bright.get("response"):
-            resp = res_bright["response"]
-            if "**" in resp:
-                try:
-                    settings["brightness"] = int(resp.split("**")[1])
-                except ValueError:
-                    pass
-                    
-        # 3. Bluetooth (BLE)
-        res_ble = self.device.is_ble_on()
-        if res_ble.get("success") and res_ble.get("response"):
-            resp = res_ble["response"]
-            settings["ble"] = (resp == "TRUE")
-            
-        # 4. Idle Mode
-        res_idle = self.device.get_idle()
-        if res_idle.get("success") and res_idle.get("response"):
-            resp = res_idle["response"]
-            parsed_idle = self._parse_get_idle(resp)
-            if parsed_idle:
-                settings["idle"] = parsed_idle
+        self._run_device_task(lambda: collect_device_settings(self.device), self._on_device_settings_loaded)
 
-        # 5. BLE PIN status
-        res_pin_changed = self.device.is_ble_pin_changed()
-        if res_pin_changed.get("success") and res_pin_changed.get("response"):
-            settings["ble_pin_changed"] = (res_pin_changed["response"] == "TRUE")
-
-        self.device_settings_loaded.emit(settings)
-
-    @pyqtSlot(dict)
     def _on_device_settings_loaded(self, settings):
-        """Update UI elements based on queried device settings."""
-        # Update Volume
+        if getattr(self, "_disposed", False) or not isinstance(settings, dict):
+            return
         if "volume" in settings:
             vol = settings["volume"]
             self.volume_slider.blockSignals(True)
             self.volume_slider.setValue(vol)
             self.volume_slider.blockSignals(False)
             self.volume_val_label.setText(f"{vol}%")
-            
-        # Update Brightness
+
         if "brightness" in settings:
             bright = settings["brightness"]
             self.brightness_slider.blockSignals(True)
             self.brightness_slider.setValue(bright)
             self.brightness_slider.blockSignals(False)
             self.brightness_val_label.setText(f"{bright}%")
-            
-        # Update Bluetooth (BLE) State
+
         if "ble" in settings:
             self._update_ble_buttons_style(settings["ble"])
             self._ble_is_on = settings["ble"]
 
-        # Store BLE PIN state for popup logic
         if "ble_pin_changed" in settings:
             self._ble_pin_changed = settings["ble_pin_changed"]
-            # Trigger BLE PIN warning check if window is currently visible
-            if getattr(self, '_is_visible', False):
+            if getattr(self, "_is_visible", False):
                 QTimer.singleShot(300, self._check_ble_pin_warning)
-            
-        # Update Idle mode selection and its fields
+
         if "idle" in settings:
             idle_cfg = settings["idle"]
             mode = (idle_cfg.get("mode") or "").upper()
-            
-            mode_map = {
-                "SLEEP_WAKE": 0,
-                "SINGLE": 1,
-                "CYCLE": 2,
-                "SLEEP": 3
-            }
+            mode_map = {"SLEEP_WAKE": 0, "SINGLE": 1, "CYCLE": 2, "SLEEP": 3}
             if mode in mode_map:
                 idx = mode_map[mode]
                 self.idle_mode_dropdown.blockSignals(True)
                 self.idle_mode_dropdown.setCurrentIndex(idx)
                 self.idle_mode_dropdown.blockSignals(False)
                 self._on_idle_mode_change(idx)
-                
-                if idx == 0: # SLEEP_WAKE
+
+                if idx == 0:
                     img = idle_cfg.get("image_name") or "IMG1"
-                    sleep_sec = int(idle_cfg.get("sleep_ms", "30000")) // 1000
-                    wake_sec = int(idle_cfg.get("wake_ms", "120000")) // 1000
-                    
+                    sleep_sec = _ms_to_seconds(idle_cfg.get("sleep_ms"), 30)
+                    wake_sec = _ms_to_seconds(idle_cfg.get("wake_ms"), 120)
                     self.idle_img1.setCurrentText(img)
                     self.idle_sleep_sec.setText(str(sleep_sec))
                     self.idle_wake_sec.setText(str(wake_sec))
-                elif idx == 1: # SINGLE
-                    img = idle_cfg.get("image_name") or "IMG1"
-                    self.idle_img1.setCurrentText(img)
-                elif idx == 2: # CYCLE
-                    img1 = idle_cfg.get("img1") or "IMG1"
-                    img2 = idle_cfg.get("img2") or "IMG2"
-                    time1_sec = int(idle_cfg.get("time1", "60000")) // 1000
-                    time2_sec = int(idle_cfg.get("time2", "60000")) // 1000
-                    
-                    self.idle_img1.setCurrentText(img1)
-                    self.idle_img2.setCurrentText(img2)
-                    self.idle_time1_sec.setText(str(time1_sec))
-                    self.idle_time2_sec.setText(str(time2_sec))
-                elif idx == 3: # SLEEP
-                    img = idle_cfg.get("image_name") or "IMG1"
-                    sleep_sec = int(idle_cfg.get("inactivity_ms", "30000")) // 1000
-                    
-                    self.idle_img1.setCurrentText(img)
-                    self.idle_sleep_sec.setText(str(sleep_sec))
+                elif idx == 1:
+                    self.idle_img1.setCurrentText(idle_cfg.get("image_name") or "IMG1")
+                elif idx == 2:
+                    self.idle_img1.setCurrentText(idle_cfg.get("img1") or "IMG1")
+                    self.idle_img2.setCurrentText(idle_cfg.get("img2") or "IMG2")
+                    self.idle_time1_sec.setText(str(_ms_to_seconds(idle_cfg.get("time1"), 60)))
+                    self.idle_time2_sec.setText(str(_ms_to_seconds(idle_cfg.get("time2"), 60)))
+                elif idx == 3:
+                    self.idle_img1.setCurrentText(idle_cfg.get("image_name") or "IMG1")
+                    self.idle_sleep_sec.setText(str(_ms_to_seconds(idle_cfg.get("inactivity_ms"), 30)))
 
     def _update_ble_buttons_style(self, ble_on: bool):
-        if ble_on:
-            self.btn_ble_on.setObjectName("primaryBtn")
-            self.btn_ble_off.setObjectName("secondaryBtn")
-        else:
-            self.btn_ble_on.setObjectName("secondaryBtn")
-            self.btn_ble_off.setObjectName("primaryBtn")
-        self.btn_ble_on.style().unpolish(self.btn_ble_on)
-        self.btn_ble_on.style().polish(self.btn_ble_on)
-        self.btn_ble_off.style().unpolish(self.btn_ble_off)
-        self.btn_ble_off.style().polish(self.btn_ble_off)
+        c = self.theme_tokens
+        if hasattr(self, "ble_segmented"):
+            self.ble_segmented.blockSignals(True)
+            self.ble_segmented.setCurrentIndex(1 if ble_on else 0, animate=False)
+            self.ble_segmented.blockSignals(False)
+        if hasattr(self, "ble_icon_lbl"):
+            icon_name = "bluetooth" if ble_on else "bluetooth_disabled"
+            icon_color = str(c["accent"] if ble_on else c["text_muted"])
+            self.ble_icon_lbl.setPixmap(_get_icon(icon_name, icon_color, size=16).pixmap(QSize(16, 16)))
 
     def _handle_command_result(self, res: dict, feedback_label: QLabel, success_text: str):
         if res.get("success"):
-            self._show_feedback(feedback_label, success_text, self.theme_tokens["success_text"])
+            self._show_feedback(feedback_label, success_text, str(self.theme_tokens["success_text"]))
         else:
             err = res.get("error") or "Unknown error"
-            self._show_feedback(feedback_label, f"✗ {err}", self.theme_tokens["warning_text"])
+            self._show_feedback(feedback_label, err, str(self.theme_tokens["warning_text"]))
 
-    def _show_feedback(self, label, text, color="#16a34a"):
-        """Show a brief feedback message on a label, auto-hide after 3s."""
+    def _show_feedback(self, label, text, color="#1E8E3E"):
         label.setText(text)
-        label.setStyleSheet(f"color: {color};")
+        label.setStyleSheet(f"color: {color}; font-weight: 500;")
         label.setVisible(True)
-        # Auto-hide after 3 seconds
-        QTimer.singleShot(3000, lambda: label.setVisible(False))
-
-
+        # One restartable timer per label so an older message never hides a newer one.
+        timer = getattr(label, "_feedback_timer", None)
+        if timer is None:
+            timer = QTimer(label)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda: label.setVisible(False))
+            label._feedback_timer = timer
+        timer.start(3000)
 
     def _fetch_languages(self):
         langs = get_languages()
-        self.languages_loaded.emit(langs)
+        if not getattr(self, "_disposed", False):
+            try:
+                self.languages_loaded.emit(langs)
+            except RuntimeError:
+                pass
 
     @pyqtSlot(list)
     def _on_languages_loaded(self, langs: list[str]):
+        if getattr(self, "_disposed", False):
+            return
         self.language_dropdown.clear()
         if langs:
             self.language_dropdown.addItems(langs)
@@ -1454,100 +1770,160 @@ class TrayFlyout(QWidget):
         else:
             self.language_dropdown.addItem("Failed to load languages")
 
+    def _resolve_device_model(self) -> str | None:
+        """Resolve the connected hardware model code without falling back to an assumed model."""
+        model = getattr(self.device, "model", None) or extract_model_code(getattr(self.device, "device_id", None))
+        if model:
+            return model
+        update_info = getattr(self.device, "firmware_update_info", None)
+        if isinstance(update_info, dict) and update_info.get("model"):
+            return str(update_info["model"])
+        return None
+
     def _open_language_update_page(self):
         lang = self.language_dropdown.currentText()
         if not lang or "Loading" in lang or "Failed" in lang:
             return
 
-        model = getattr(self.device, "model", None)
-        if not model:
-            model = extract_model_code(self.device.device_id)
-        if not model:
-            model = "B31"
-
+        model = self._resolve_device_model()
         url = build_update_url(model=model, port=self.device.port, language=lang)
-
-        # Suspend auto-connection for 2 minutes (120 seconds) to let the flasher work
         self.device.suspend_auto_connect(120)
-
-        # Disconnect so the web flasher can claim the serial port
         if self.device.connected:
-            threading.Thread(target=self.device.disconnect, daemon=True).start()
-
+            self._run_device_task(self.device.disconnect)
         self.showMinimized()
         QDesktopServices.openUrl(QUrl(url))
 
     def _open_firmware_update_page(self):
-        """
-        Disconnect the device (freeing the COM port for the web flasher),
-        minimize the app, then open the firmware-update page in the browser.
-        """
-        update_info = getattr(self.device, "firmware_update_info", None) or {}
-        url = update_info.get("update_url") or "https://yarsa.tech/firmware-update"
-
-        # Suspend auto-connection for 2 minutes (120 seconds) to let the flasher work
+        update_info = getattr(self.device, "firmware_update_info", None)
+        url = update_info.get("update_url") if isinstance(update_info, dict) else None
+        if not url:
+            url = build_update_url(
+                model=self._resolve_device_model(),
+                firmware_version=getattr(self.device, "firmware_id", None),
+                port=getattr(self.device, "port", None),
+            )
         self.device.suspend_auto_connect(120)
-
-        # Disconnect so the web flasher can claim the serial port
         if self.device.connected:
-            threading.Thread(target=self.device.disconnect, daemon=True).start()
-
-        # Minimize out of the way
+            self._run_device_task(self.device.disconnect)
         self.showMinimized()
-
-        # Open browser
         QDesktopServices.openUrl(QUrl(url))
 
     def _rescan_ports(self):
-        """Populate the port dropdown with available serial ports."""
-        self.port_dropdown.clear()
-        ports = self.device.get_available_ports()
-        
-        # Filter for CH340/CH341 type devices
-        ch340_ports = [p for p in ports if p["is_ch340"]]
-        
-        if not ch340_ports:
-            self.port_dropdown.addItem("No Nizi devices found")
-            return
+        self._run_device_task(self.device.get_available_ports, self._on_ports_scanned, controls=(self.btn_rescan,))
 
+    def _on_ports_scanned(self, ports):
+        self.port_dropdown.clear()
+        ch340_ports = [p for p in ports if p["is_ch340"]] if isinstance(ports, list) else []
+        if not ch340_ports:
+            self.port_dropdown.addItem("No NiziPOS devices found")
+            return
         for p in ch340_ports:
-            label = f"{p['port']} - {p['description']} ({APP_NAME})"
+            label = f"{p['port']} — {p['description']}"
             self.port_dropdown.addItem(label, p["port"])
 
-    def _on_mode_changed(self, button):
-        """Handle auto/manual mode switching."""
-        is_auto = button == self.radio_auto
+    def _on_mode_segmented_changed(self, index: int):
+        is_auto = index == 0
         self.device.enable_auto_connect(is_auto)
-        
-        # If switching to manual while disconnected, ensure port UI is visible
-        # If switching to auto while disconnected, polling will start
         self._on_status_updated(self.device.connected, self.device.port or "")
 
-    def _apply_device_screen_profile(self):
-        """
-        Auto-select image target size and buzzer visibility from device ID:
-        - B30/B31 -> 2.8" (240x320)
-        - B32/B33 -> 3.5" (320x480)
-        - Buzzer: only available on B30 and B32
-        """
-        device_id = (getattr(self.device, "device_id", None) or "").upper().replace("_", "")
-        if "B30" in device_id or "B31" in device_id:
-            self.preview_size.setCurrentIndex(0)
-            self.preview_size.setEnabled(False)
-            self.wallpaper_size.setCurrentIndex(0)
-            self.wallpaper_size.setEnabled(False)
-        elif "B32" in device_id or "B33" in device_id:
-            self.preview_size.setCurrentIndex(1)
-            self.preview_size.setEnabled(False)
-            self.wallpaper_size.setCurrentIndex(1)
-            self.wallpaper_size.setEnabled(False)
+    def _update_theme_toggle_icon(self):
+        c = self.theme_tokens
+        if self._light_theme:
+            self.btn_theme_toggle.setIcon(_get_icon("dark_mode", str(c["text_secondary"]), size=14))
+            self.btn_theme_toggle.setToolTip("Switch to Dark Theme")
         else:
-            # Unknown device id: allow manual selection.
+            self.btn_theme_toggle.setIcon(_get_icon("light_mode", str(c["warning_text"]), size=14))
+            self.btn_theme_toggle.setToolTip("Switch to Light Theme")
+
+    def _toggle_theme(self):
+        from config import config
+
+        next_mode = "dark" if self._light_theme else "light"
+        config.set_theme_mode(next_mode)
+        self.apply_theme()
+
+    def apply_theme(self):
+        """Re-apply light/dark stylesheet and re-tint all icons cleanly in one atomic repaint."""
+        _base = Path(__file__).resolve().parent
+        _arrow = (_base / "assets" / "dropdown_arrow.svg").as_posix()
+        app = QApplication.instance()
+        palette_lightness = app.palette().window().color().lightness() if app is not None else None
+        self._light_theme = prefers_light_theme(palette_lightness=palette_lightness)
+        self.theme_tokens = get_theme_tokens(self._light_theme)
+        c = self.theme_tokens
+
+        self.setUpdatesEnabled(False)
+        try:
+            self.setStyleSheet(get_flyout_stylesheet(self._light_theme, _arrow))
+            self.mode_segmented.set_theme(self._light_theme)
+            if hasattr(self, "ble_segmented"):
+                self.ble_segmented.set_theme(self._light_theme)
+            self.page_selector.set_theme(self._light_theme)
+            self._update_theme_toggle_icon()
+
+            self.btn_rescan.setIcon(_get_icon("refresh", str(c["text_secondary"]), size=14))
+            self.btn_settings.setIcon(_get_icon("settings", str(c["text_muted"]), size=14))
+            self.btn_quit.setIcon(_get_icon("logout", str(c["text_muted"]), size=14))
+            self.btn_update_firmware.setIcon(_get_icon("download", str(c["text_primary"]), size=14))
+            for btn, icon_name, col in (
+                (self.btn_select_wallpaper, "folder_open", c["text_primary"]),
+                (self.btn_select_preview, "folder_open", c["text_primary"]),
+                (self.btn_open_log, "folder_open", c["text_primary"]),
+                (self.btn_refresh_log, "refresh", c["text_primary"]),
+                (self.btn_idle, "bedtime", c["text_secondary"]),
+                (self.btn_wake, "light_mode", c["text_secondary"]),
+                (self.btn_quick_wait, "hourglass_top", c["text_secondary"]),
+                (self.btn_quick_pass, "check_circle", c["text_secondary"]),
+                (self.btn_restart, "restart_alt", c["text_secondary"]),
+                (self.btn_format, "delete_forever", c["danger_text"]),
+                (self.btn_update_language, "download", c["text_primary"]),
+                (self.btn_buzzer_on, "notifications", c["text_primary"]),
+                (self.btn_buzzer_off, "notifications_off", c["text_primary"]),
+                (self.btn_ble_change_pin, "key", c["text_primary"]),
+                (self.btn_ble_reset_pin, "lock_reset", c["text_primary"]),
+            ):
+                btn.setIcon(_get_icon(icon_name, str(col), size=16))
+                btn.setIconSize(QSize(16, 16))
+            self._update_ble_buttons_style(getattr(self, "_ble_is_on", False))
+            if hasattr(self, "_wall_title"):
+                self._wall_title.setStyleSheet(f"font-weight: 600; color: {c['text_primary']}; font-size: 9.5pt;")
+            if hasattr(self, "_temp_title"):
+                self._temp_title.setStyleSheet(f"font-weight: 600; color: {c['text_primary']}; font-size: 9.5pt;")
+            self._refresh_status_theme_colors()
+        finally:
+            self.setUpdatesEnabled(True)
+            self.update()
+
+    def _refresh_status_theme_colors(self):
+        """Update status card colors/icons on theme change without re-querying device or resizing window."""
+        c = self.theme_tokens
+        connected = bool(self.device.connected)
+        dot_color = c["success"] if connected else c["placeholder"]
+        self.status_dot.setStyleSheet(f"background-color: {dot_color}; border-radius: 5px;")
+        self.status_label.setStyleSheet(f"color: {c['text_primary']}; font-size: 11.5pt; font-weight: 700;")
+        self.update_available_label.setStyleSheet(
+            f"color: {c['warning_text']}; font-size: 8.5pt; font-weight: 600; background: transparent;"
+        )
+        if connected:
+            self.btn_action.setIcon(_get_icon("link_off", str(c["text_primary"]), size=16))
+        else:
+            self.btn_action.setIcon(_get_icon("link", "#ffffff", size=16))
+        self.btn_action.setIconSize(QSize(16, 16))
+
+    def _apply_device_screen_profile(self):
+        caps = get_device_capabilities(getattr(self.device, "device_id", None))
+        if caps:
+            idx = caps["screen_index"]
+            self.preview_size.setCurrentIndex(idx)
+            self.preview_size.setEnabled(False)
+            self.wallpaper_size.setCurrentIndex(idx)
+            self.wallpaper_size.setEnabled(False)
+            has_buzzer = bool(caps["has_buzzer"])
+        else:
             self.preview_size.setEnabled(True)
             self.wallpaper_size.setEnabled(True)
+            has_buzzer = False
 
-        # Buzzer is only available on B30 and B32
-        has_buzzer = "B30" in device_id or "B32" in device_id
         self.buzzer_container.setVisible(has_buzzer)
         self.buzzer_section_label.setVisible(has_buzzer)
 
@@ -1555,52 +1931,60 @@ class TrayFlyout(QWidget):
 
     @pyqtSlot(str, str, bool)
     def _on_upload_status(self, text, color, enable):
-        self.preview_label.setText(text)
-        self.preview_label.setStyleSheet(f"color: {color};")
+        self._show_feedback(self.preview_feedback, text, color)
         self.btn_upload_preview.setText("Show Preview on Device")
         self.btn_upload_preview.setEnabled(enable)
 
+    @pyqtSlot(int)
+    def _on_wallpaper_upload_progress(self, pct: int):
+        self.btn_upload_wallpaper.setText(f"Uploading… {pct}%")
+
     @pyqtSlot(str, str, bool)
     def _on_wallpaper_upload_status(self, text, color, enable):
-        self.wallpaper_label.setText(text)
-        self.wallpaper_label.setStyleSheet(f"color: {color};")
+        self._show_feedback(self.wallpaper_feedback, text, color)
         self.btn_upload_wallpaper.setText("Save Wallpaper to Device")
         self.btn_upload_wallpaper.setEnabled(enable)
 
     @pyqtSlot(bool, str)
     def _on_status_updated(self, connected, port):
+        c = self.theme_tokens
         if connected:
             self._apply_device_screen_profile()
-            # Start background thread to query current device settings
-            threading.Thread(target=self._query_device_settings, daemon=True).start()
+            self._query_device_settings()
 
+            self.status_dot.setStyleSheet(
+                f"background-color: {c['success']}; border-radius: 5px;"
+            )
             self.status_label.setText("Connected")
-            self.status_label.setStyleSheet(f"color: {self.theme_tokens["success_text"]}; font-size: 15px; font-weight: 600;")
-            self.instruction_label.setText(f"Communicating on {port}")
-
-            # Show firmware version if available
+            self.status_label.setStyleSheet(
+                f"color: {c['text_primary']}; font-size: 11.5pt; font-weight: 700;"
+            )
             fw = getattr(self.device, "firmware_id", None)
-            if fw:
-                self.firmware_label.setText(f"Firmware: {fw}")
-                self.firmware_label.setVisible(True)
-            else:
-                self.firmware_label.setVisible(False)
+            fw_clean = fw.strip().lstrip("vV") if isinstance(fw, str) else ""
+            meta = f"{port}" + (f" · v{fw_clean}" if fw_clean else "")
+            self.instruction_label.setText(meta)
+            self.instruction_label.setVisible(True)
+            self.firmware_label.setVisible(False)
 
-            # Show update badge if a newer firmware is available
-            update_info = getattr(self.device, "firmware_update_info", None) or {}
-            if update_info.get("update_available"):
+            update_info = getattr(self.device, "firmware_update_info", None)
+            has_update = isinstance(update_info, dict) and bool(update_info.get("update_available"))
+            if has_update:
                 latest = update_info.get("latest_clean", "")
-                self.update_available_label.setText(f"⚠ Update available: {latest}")
+                latest_str = f" {latest}" if isinstance(latest, str) and latest else ""
+                self.update_available_label.setText(f"Update available:{latest_str}")
+                self.update_banner.setVisible(True)
                 self.update_available_label.setVisible(True)
                 self.btn_update_firmware.setVisible(True)
             else:
+                self.update_banner.setVisible(False)
                 self.update_available_label.setVisible(False)
                 self.btn_update_firmware.setVisible(False)
 
             self.btn_action.setText("Disconnect")
-            self.btn_action.setIcon(_get_icon("power_off"))
+            self.btn_action.setIcon(_get_icon("link_off", str(c["text_primary"]), size=16))
+            self.btn_action.setIconSize(QSize(16, 16))
             self.btn_action.setObjectName("disconnectBtn")
-            self.btn_action.setStyleSheet("")  # re-apply from stylesheet
+            self.btn_action.setStyleSheet("")
             self.btn_action.style().unpolish(self.btn_action)
             self.btn_action.style().polish(self.btn_action)
             self.btn_action.setEnabled(True)
@@ -1608,21 +1992,28 @@ class TrayFlyout(QWidget):
             self.commands_container.setVisible(True)
             self.port_selection_container.setVisible(False)
             QTimer.singleShot(10, self._clear_all_focus)
-            if hasattr(self, 'preview_file_path') and self.preview_file_path:
+            if getattr(self, "preview_file_path", None):
                 self.btn_upload_preview.setEnabled(True)
-            if hasattr(self, 'wallpaper_file_path') and self.wallpaper_file_path:
+            if getattr(self, "wallpaper_file_path", None):
                 self.btn_upload_wallpaper.setEnabled(True)
         else:
             self.preview_size.setEnabled(True)
             self.wallpaper_size.setEnabled(True)
+            self.status_dot.setStyleSheet(
+                f"background-color: {c['placeholder']}; border-radius: 5px;"
+            )
             self.status_label.setText("Disconnected")
-            self.status_label.setStyleSheet(f"color: {self.theme_tokens["text_muted"]}; font-size: 15px; font-weight: 600;")
+            self.status_label.setStyleSheet(
+                f"color: {c['text_primary']}; font-size: 11.5pt; font-weight: 700;"
+            )
             self.instruction_label.setText("Plug in device to get started.")
             self.firmware_label.setVisible(False)
+            self.update_banner.setVisible(False)
             self.update_available_label.setVisible(False)
             self.btn_update_firmware.setVisible(False)
-            self.btn_action.setText("Connect Now")
-            self.btn_action.setIcon(_get_icon("power"))
+            self.btn_action.setText("Connect")
+            self.btn_action.setIcon(_get_icon("link", "#ffffff", size=16))
+            self.btn_action.setIconSize(QSize(16, 16))
             self.btn_action.setObjectName("connectBtn")
             self.btn_action.setStyleSheet("")
             self.btn_action.style().unpolish(self.btn_action)
@@ -1630,48 +2021,53 @@ class TrayFlyout(QWidget):
             self.btn_action.setEnabled(True)
 
             self.commands_container.setVisible(False)
-            
-            # Port selection only visible in Manual mode when disconnected
-            is_manual = self.radio_manual.isChecked()
+
+            is_manual = self.mode_segmented.currentIndex() == 1
             self.port_selection_container.setVisible(is_manual)
             self.instruction_label.setVisible(not is_manual)
             QTimer.singleShot(10, self._clear_all_focus)
-            
+
             if is_manual:
                 self._rescan_ports()
 
+        self._adjust_window_size()
         QTimer.singleShot(20, self._adjust_window_size)
 
     def _adjust_window_size(self):
-        # Allow the layout to calculate its required height
+        if getattr(self, "_disposed", False):
+            return
+        if hasattr(self, "scroll_content") and self.scroll_content.layout():
+            self.scroll_content.layout().activate()
         self.scroll_content.adjustSize()
-        req_height = self.scroll_content.sizeHint().height()
-        
-        screen = QGuiApplication.primaryScreen()
-        if screen:
-            max_height = int(screen.availableGeometry().height() * 0.8)
-        else:
-            max_height = 800
-            
+        header_h = self.header_widget.sizeHint().height() if hasattr(self, "header_widget") else 0
+        footer_h = self.footer_widget.sizeHint().height() if hasattr(self, "footer_widget") else 0
+        req_height = header_h + self.scroll_content.sizeHint().height() + footer_h + 4
+        prev_h = self.height()
+        screen = QGuiApplication.screenAt(self.frameGeometry().center()) or QGuiApplication.primaryScreen()
+        max_height = int(screen.availableGeometry().height() * 0.90) if screen else 800
         target_height = min(req_height, max_height)
         self.resize(self.width(), target_height)
+        if self.isVisible() and screen is not None and abs(target_height - prev_h) > 1:
+            geo = screen.availableGeometry()
+            x = geo.x() + (geo.width() - self.width()) // 2
+            y = geo.y() + (geo.height() - target_height) // 2
+            self.move(x, y)
 
     def _manual_connect(self):
         if self.device.connected:
-            self.device.disconnect()
+            self._run_device_task(self.device.disconnect, controls=(self.btn_action,))
         else:
             selected_port = self.port_dropdown.currentData()
-            
             self.btn_action.setEnabled(False)
             self.btn_action.setText("Connecting…")
-            self.btn_action.setIcon(_get_icon("hourglass_top"))
+            self.btn_action.setIcon(_get_icon("hourglass_top", "#ffffff", size=15))
+            self.btn_action.setIconSize(QSize(15, 15))
 
-            def _do():
-                res = self.device.connect(port=selected_port)
+            def _done(res):
                 if not res.get("success", False):
-                    self.status_updated.emit(self.device.connected, self.device.port or "")
+                    self._on_status_updated(self.device.connected, self.device.port or "")
 
-            threading.Thread(target=_do, daemon=True).start()
+            self._run_device_task(lambda: self.device.connect(port=selected_port), _done)
 
     def _quit_app(self):
         self.hide()
@@ -1682,6 +2078,7 @@ class TrayFlyout(QWidget):
         from ui_components import SettingsDialog
         dlg = SettingsDialog(self)
         dlg.exec()
+        dlg.deleteLater()
 
     def _open_log_file(self):
         from config import config
@@ -1696,7 +2093,6 @@ class TrayFlyout(QWidget):
             try:
                 with open(log_file, "r", encoding="utf-8") as f:
                     lines = f.readlines()
-                # Show last 50 lines
                 self.log_display.setPlainText("".join(lines[-50:]))
             except Exception as e:
                 self.log_display.setPlainText(f"Failed to read log: {e}")
@@ -1706,77 +2102,94 @@ class TrayFlyout(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._refresh_logs()
+        self._adjust_window_size()
         QTimer.singleShot(20, self._adjust_window_size)
         QTimer.singleShot(50, self._clear_all_focus)
-        # Check BLE PIN warning when user opens the window (data may already be loaded)
         QTimer.singleShot(400, self._check_ble_pin_warning)
 
     def _check_ble_pin_warning(self):
-        """Show a warning popup if BLE is ON and PIN hasn't been changed from default."""
+        if getattr(self, "_disposed", False):
+            return
         if not self.device.connected:
             return
-        if not getattr(self, '_ble_is_on', False):
+        if not getattr(self, "_ble_is_on", False):
             return
-        if getattr(self, '_ble_pin_changed', True):  # default True = don't warn
+        if getattr(self, "_ble_pin_changed", True):
             return
 
-        from ui_components import ModernPromptDialog
         dlg = ModernPromptDialog(
             parent=self,
             title="BLE Security Warning",
             headline_text="Default BLE PIN Active",
-            info_text="Terminal Bluetooth interface is using the factory default PIN. Configure a secure 6-digit PIN to prevent unauthorized pairings.",
+            info_text="Default BLE PIN active. Set a custom PIN.",
             yes_text="Change PIN",
             no_text="Dismiss",
         )
         dlg.exec()
-        if dlg.is_accepted:
+        accepted = dlg.is_accepted
+        dlg.deleteLater()
+        if accepted:
             self._show_change_pin_dialog()
 
     def _show_change_pin_dialog(self):
-        """Show dialog to change BLE PIN."""
         from ui_components import BleChangePinDialog
         dlg = BleChangePinDialog(parent=self)
         dlg.exec()
-        if dlg.old_pin and dlg.new_pin:
-            res = self.device.change_ble_pin(dlg.old_pin, dlg.new_pin)
-            resp = (res.get("response") or "").upper()
-            is_err = any(err_word in resp for err_word in ("ERROR", "FAIL", "WRONG", "INVALID"))
-            if res.get("success") and not is_err:
-                self._show_feedback(self.ble_feedback,
-                    "✓ BLE PIN changed. Device is rebooting...",
-                    self.theme_tokens["success_text"])
+        old_pin, new_pin = dlg.old_pin, dlg.new_pin
+        dlg.deleteLater()
+        if not (old_pin and new_pin):
+            return
+
+        def _done(res):
+            if res.get("success"):
+                self._show_feedback(
+                    self.ble_feedback,
+                    "BLE PIN changed. Device is rebooting…",
+                    str(self.theme_tokens["success_text"]),
+                )
             else:
                 err = res.get("response") or res.get("error") or "Unknown error"
-                self._show_feedback(self.ble_feedback,
-                    f"✗ PIN change failed: {err}",
-                    self.theme_tokens["warning_text"])
+                self._show_feedback(
+                    self.ble_feedback,
+                    f"PIN change failed: {err}",
+                    str(self.theme_tokens["warning_text"]),
+                )
+
+        self._run_device_task(
+            lambda: self.device.change_ble_pin(old_pin, new_pin), _done, controls=(self.btn_ble_change_pin,)
+        )
 
     def _confirm_reset_pin(self):
-        """Show confirmation dialog before resetting BLE PIN to default."""
-        from ui_components import ModernPromptDialog
         dlg = ModernPromptDialog(
             parent=self,
             title="Reset BLE PIN",
-            headline_text="Reset BLE PIN to Default",
-            info_text="Restores the Bluetooth interface to the factory MAC-derived PIN and reboots the hardware device.",
+            headline_text="Reset BLE PIN",
+            info_text="Restore factory BLE PIN and reboot device.",
             yes_text="Reset PIN",
             no_text="Cancel",
         )
         dlg.exec()
-        if dlg.is_accepted:
-            res = self.device.reset_ble_pin()
-            resp = (res.get("response") or "").upper()
-            is_err = any(err_word in resp for err_word in ("ERROR", "FAIL", "WRONG", "INVALID"))
-            if res.get("success") and not is_err:
-                self._show_feedback(self.ble_feedback,
-                    "✓ BLE PIN reset. Device is rebooting...",
-                    self.theme_tokens["success_text"])
+        accepted = dlg.is_accepted
+        dlg.deleteLater()
+        if not accepted:
+            return
+
+        def _done(res):
+            if res.get("success"):
+                self._show_feedback(
+                    self.ble_feedback,
+                    "BLE PIN reset. Device is rebooting…",
+                    str(self.theme_tokens["success_text"]),
+                )
             else:
                 err = res.get("response") or res.get("error") or "Unknown error"
-                self._show_feedback(self.ble_feedback,
-                    f"✗ PIN reset failed: {err}",
-                    self.theme_tokens["warning_text"])
+                self._show_feedback(
+                    self.ble_feedback,
+                    f"PIN reset failed: {err}",
+                    str(self.theme_tokens["warning_text"]),
+                )
+
+        self._run_device_task(self.device.reset_ble_pin, _done, controls=(self.btn_ble_reset_pin,))
 
     # ── Window management ────────────────────────────────────────────────
 
@@ -1784,9 +2197,24 @@ class TrayFlyout(QWidget):
         event.ignore()
         self.hide()
 
+    def dispose(self):
+        """Cleanly release timers, callbacks, and Qt resources on programmatic teardown."""
+        self._disposed = True
+        if self._page_anim is not None:
+            self._page_anim.stop()
+        # Drop queued device requests; an in-flight one finishes on the worker and is discarded.
+        self._device_executor.shutdown(wait=False, cancel_futures=True)
+        if hasattr(self, "device") and self.device is not None:
+            try:
+                self.device.set_status_callback(None)
+            except Exception:
+                pass
+        self.hide()
+        self.deleteLater()
+
     @pyqtSlot()
     def _toggle_internal(self):
-        if self._is_visible:
+        if self._is_visible and self.isVisible() and not self.isMinimized():
             self.hide()
         else:
             self.show_window()
@@ -1796,8 +2224,6 @@ class TrayFlyout(QWidget):
 
     def show_window(self):
         self._adjust_window_size()
-        
-        # Center on primary screen
         screen = QApplication.primaryScreen()
         geo = screen.availableGeometry()
         x = geo.x() + (geo.width() - self.width()) // 2
@@ -1809,14 +2235,15 @@ class TrayFlyout(QWidget):
         self._is_visible = True
         self._clear_all_focus()
         QTimer.singleShot(50, self._clear_all_focus)
-        
-        # Force foreground focus on macOS for background agents (LSUIElement=True)
-        import platform
+
         if platform.system() == "Darwin":
-            import os
-            os.system("osascript -e 'tell application \"System Events\" to set frontmost of every process whose name is \"NiziPOSConnector\" to true' >/dev/null 2>&1")
+            os.system(
+                "osascript -e 'tell application \"System Events\" to set frontmost of every process whose name is \"NiziPOSConnector\" to true' >/dev/null 2>&1"
+            )
 
     def _clear_all_focus(self):
+        if getattr(self, "_disposed", False):
+            return
         fw = QApplication.focusWidget()
         if fw and fw is not self:
             fw.clearFocus()
@@ -1828,7 +2255,6 @@ class TrayFlyout(QWidget):
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.MouseButtonPress:
-            from PyQt6.QtWidgets import QLineEdit, QTextEdit
             if not isinstance(obj, (QLineEdit, QTextEdit, SafeComboBox)):
                 self._clear_all_focus()
         return super().eventFilter(obj, event)
