@@ -423,7 +423,8 @@ class TestVAPTSecurity(unittest.TestCase):
         # 1. Centralized active session state machine tracking and terminal state locking
         self.assertIn("activeSession", core_js)
         self.assertIn("TERMINAL_PAID", core_js)
-        self.assertIn("TERMINAL_FAILED", core_js)
+        # FAIL is non-terminal (a verified PASS may follow a failed attempt); PASS stays terminal.
+        self.assertIn('activeSession.state = "FAILED"', core_js)
         self.assertIn("QR_ACTIVE", core_js)
         self.assertIn("SESSION_TTL_MS", core_js)
 
@@ -463,6 +464,7 @@ let document = {{
 }};
 let chrome = {{
   runtime: {{
+    id: 'nizi-test-extension',
     sendMessage: (msg) => {{
       if (msg.type === 'SEND_DATA') sentCommands.push(msg.data);
     }},
@@ -517,6 +519,33 @@ if (sentCommands.length !== 0) process.exit(108);
 // 9. Valid completion for new QR -> PASS sent
 Core.setPaymentStatus('paid', {{ transactionId: 'TEST_TXN_02', amount: '100.00' }});
 if (sentCommands.length !== 1 || !sentCommands[0].includes('PASS**Rs. 100.00')) process.exit(109);
+
+// 10. FAIL is non-terminal: a verified PASS after a failed attempt is still delivered
+sentCommands = [];
+Core.setPaymentData({{ qrMessage: '0002010102125403200530352462150511TEST_TXN_03', amount: '200.00' }});
+sentCommands = [];
+Core.setPaymentStatus('failed', {{ transactionId: 'TEST_TXN_03' }});
+Core.setPaymentStatus('paid', {{ transactionId: 'TEST_TXN_03', amount: '200.00' }});
+if (!sentCommands.some((c) => c.includes('PASS**Rs. 200.00'))) process.exit(110);
+
+// 11. Same QR re-delivered after PASS does not re-arm the session (no duplicate PASS)
+sentCommands = [];
+Core.setPaymentData({{ qrMessage: '0002010102125403200530352462150511TEST_TXN_03', amount: '200.00' }});
+Core.setPaymentStatus('paid', {{ transactionId: 'TEST_TXN_03', amount: '200.00' }});
+if (sentCommands.some((c) => c.startsWith('PASS'))) process.exit(111);
+
+// 12. Thousands separators are parsed as the full amount, not Rs 1
+sentCommands = [];
+Core.setPaymentData({{ qrMessage: '00020101021254071500.00530352462150511TEST_TXN_04', amount: '1,500.00' }});
+sentCommands = [];
+Core.setPaymentStatus('paid', {{ transactionId: 'TEST_TXN_04', amount: '1500' }});
+if (sentCommands.length !== 1 || !sentCommands[0].includes('PASS**Rs. 1500.00')) process.exit(112);
+
+// 13. Orphaned content script (extension reloaded) sends nothing
+sentCommands = [];
+chrome.runtime.id = undefined;
+Core.setPaymentData({{ qrMessage: '0002010102125403300530352462150511TEST_TXN_05', amount: '300.00' }});
+if (sentCommands.length !== 0) process.exit(113);
 
 process.exit(0);
 """
