@@ -1228,9 +1228,7 @@ class SettingsDialog(QDialog):
         for origin in self.config.cors_allowed_origins:
             item = QListWidgetItem(origin)
             if origin.lower() in defaults:
-                # Bundled default: always allowed and updated with the app, so not removable.
-                item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-                item.setToolTip("Built-in site, updated with the app")
+                item.setToolTip("Built-in site. Removable; a fresh install restores it.")
             self.origins_list.addItem(item)
         cors_layout.addWidget(self.origins_list)
 

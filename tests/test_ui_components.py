@@ -186,6 +186,8 @@ class TestSettingsDialog(unittest.TestCase):
         from ui_components import SettingsDialog
         from config import config
 
+        # Other suites save a narrowed allowlist to the shared (sandboxed) config; start from defaults.
+        config.set_cors_settings("allowlist", config.default_cors_origins)
         dlg = SettingsDialog()
 
         # Test adding origin rejected on prompt
@@ -224,15 +226,20 @@ class TestSettingsDialog(unittest.TestCase):
             self.assertEqual(dlg.origins_list.count(), initial_count)
             mock_set.assert_called_once()
 
-        # Bundled defaults are listed but cannot be selected for removal
+        # Bundled defaults are listed, marked, and removable like any other entry
         defaults = {o.lower() for o in config.default_cors_origins}
-        self.assertTrue(defaults)
-        for i in range(dlg.origins_list.count()):
-            item = dlg.origins_list.item(i)
-            if item.text().lower() in defaults:
-                self.assertFalse(item.flags() & Qt.ItemFlag.ItemIsSelectable, item.text())
-        dlg.origins_list.setCurrentRow(0)
-        self.assertEqual(dlg.origins_list.selectedItems(), [])
+        default_rows = [i for i in range(dlg.origins_list.count()) if dlg.origins_list.item(i).text().lower() in defaults]
+        self.assertTrue(default_rows)
+        first = dlg.origins_list.item(default_rows[0])
+        first_text = first.text()
+        self.assertIn("Built-in", first.toolTip())
+        dlg.origins_list.setCurrentRow(default_rows[0])
+        self.assertEqual([i.text() for i in dlg.origins_list.selectedItems()], [first_text])
+        with patch("ui_components.ModernPromptDialog.exec"), \
+             patch("ui_components.ModernPromptDialog.is_accepted", new_callable=lambda: True), \
+             patch.object(dlg.config, "set_cors_settings") as mock_set:
+            dlg._remove_origin()
+            self.assertNotIn(first_text, mock_set.call_args[0][1])
 
         # Test copy key
         clipboard = QGuiApplication.clipboard()

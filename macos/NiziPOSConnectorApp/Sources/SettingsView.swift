@@ -359,18 +359,18 @@ struct SettingsView: View {
                                                             Text("Default")
                                                                 .font(.system(size: 10.5, weight: .medium))
                                                                 .foregroundStyle(.secondary)
-                                                                .help("Built-in site, updated with the app")
-                                                        } else {
-                                                            Button {
-                                                                requestRemoveOrigin(origin)
-                                                            } label: {
-                                                                Image(systemName: "minus.circle.fill")
-                                                                    .font(.system(size: 13))
-                                                                    .foregroundStyle(.secondary)
-                                                            }
-                                                            .buttonStyle(.borderless)
-                                                            .help("Remove \(origin)")
+                                                                .help("Built-in site. Removable; a fresh install restores it.")
                                                         }
+
+                                                        Button {
+                                                            requestRemoveOrigin(origin)
+                                                        } label: {
+                                                            Image(systemName: "minus.circle.fill")
+                                                                .font(.system(size: 13))
+                                                                .foregroundStyle(.secondary)
+                                                        }
+                                                        .buttonStyle(.borderless)
+                                                        .help("Remove \(origin)")
                                                     }
                                                     .padding(.horizontal, 10)
                                                     .padding(.vertical, 7)

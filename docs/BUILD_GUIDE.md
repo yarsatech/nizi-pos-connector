@@ -28,7 +28,9 @@ The repository-root `config.json` holds the app name, author, version, executabl
 | `version` | `NIZI_BUILD_VERSION`, then `config.json`, then `0.0.0` |
 | `github_repo` | `NIZI_POS_CONNECTOR_GITHUB_REPO`, then `config.json`, then the `origin` remote |
 
-The release workflow sets both variables, so every build checks for updates in the repository that published it. Keep `config.json` on a single line: Inno Setup reads `AppVersion` from its first line.
+The release workflow sets both variables, so every build checks for updates in the repository that published it. The Windows installer takes its version from `/DAppVer`, which the release workflow passes.
+
+`cors_allowed_origins` in `config.json` is the default CORS allowlist: the payment websites allowed out of the box. Edit it there to add or retire a site for every installation; each release ships the current list. Per-user changes made in Settings are stored separately as added and removed sites, so they survive updates and a new default still reaches installations that removed other sites.
 
 ## Build
 
