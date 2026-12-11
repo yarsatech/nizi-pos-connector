@@ -22,6 +22,8 @@ from PIL import Image
 # Ensure project root is in path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from config import config
 from web_server import app, reset_rate_limits, socketio
 

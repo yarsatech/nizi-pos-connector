@@ -4,6 +4,7 @@ the JSON-RPC bridge and the HTTP API.
 """
 
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,8 @@ if str(BASE_DIR) not in sys.path:
 
 from PIL import Image
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from device_responses import (
     collect_device_settings,
     parse_flag_response,

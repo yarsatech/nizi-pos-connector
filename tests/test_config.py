@@ -10,6 +10,8 @@ from unittest.mock import patch, MagicMock
 # Add project root to sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from config import Config, APP_NAME, APP_AUTHOR, APP_VERSION
 
 

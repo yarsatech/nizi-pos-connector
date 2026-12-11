@@ -9,6 +9,8 @@ from unittest.mock import MagicMock, patch
 # Add project root to sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from device_manager import (
     DeviceManager,
     compress_jpeg_for_device,

@@ -3,12 +3,15 @@ Formal automated test suite verifying UX visual hierarchy, API key prioritizatio
 and accessibility standards against ISO 25010 & Material Design Guidelines.
 """
 
+import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
 from PyQt6.QtWidgets import QApplication, QLabel, QPushButton, QFrame
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from config import config
 from ui_components import CustomApiKeyDialog, SettingsDialog
 

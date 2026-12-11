@@ -3,6 +3,7 @@ Comprehensive End-to-End Automated QA Test Suite for all 7 Stacked Pages and UI 
 Verifies page index alignment, widget initialization, dynamic interactions, and error-free operation.
 """
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -14,6 +15,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from ui_app import TrayFlyout, SafeComboBox
 from device_manager import DeviceManager
 

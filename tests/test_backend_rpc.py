@@ -1,5 +1,6 @@
 """Tests for headless JSON-RPC backend bridge used by native macOS SwiftUI UI."""
 
+import os
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from backend_rpc import _dispatch, _snapshot_state
 from config import Config
 
