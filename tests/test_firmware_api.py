@@ -15,6 +15,8 @@ from unittest.mock import patch, MagicMock
 # Add the project root to sys.path so imports work without installing
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from ota.firmware_api import (
     extract_model_code,
     _strip_firmware_prefix,

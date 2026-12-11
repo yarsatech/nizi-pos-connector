@@ -13,6 +13,8 @@ import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from config import OTA_TEMP_DIR_NAME
 from ota.github import UpdateInfo, parse_update_info
 from ota.ota_updater import (

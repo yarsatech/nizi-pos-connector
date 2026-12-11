@@ -68,6 +68,10 @@ struct SettingsView: View {
         persistCorsPolicy(closeOnSuccess: false, notice: "Added and saved \(origin)")
     }
 
+    private func isDefaultOrigin(_ origin: String) -> Bool {
+        backend.corsDefaultOrigins.contains { $0.caseInsensitiveCompare(origin) == .orderedSame }
+    }
+
     private func requestRemoveOrigin(_ origin: String) {
         pendingRemoveOrigin = origin
     }
@@ -106,6 +110,7 @@ struct SettingsView: View {
                 await MainActor.run {
                     backend.corsMode = res["cors_mode"] as? String ?? modeToSave
                     backend.corsAllowedOrigins = res["cors_allowed_origins"] as? [String] ?? originsToSave
+                    if let defaults = res["cors_default_origins"] as? [String] { backend.corsDefaultOrigins = defaults }
                     isSaving = false
                     if let notice {
                         withAnimation(BrandTheme.spring) { originSavedNotice = notice }
@@ -349,6 +354,13 @@ struct SettingsView: View {
                                                             .lineLimit(1)
                                                             .truncationMode(.middle)
                                                             .frame(maxWidth: .infinity, alignment: .leading)
+
+                                                        if isDefaultOrigin(origin) {
+                                                            Text("Default")
+                                                                .font(.system(size: 10.5, weight: .medium))
+                                                                .foregroundStyle(.secondary)
+                                                                .help("Built-in site. Removable; a fresh install restores it.")
+                                                        }
 
                                                         Button {
                                                             requestRemoveOrigin(origin)

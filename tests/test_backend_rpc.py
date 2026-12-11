@@ -1,5 +1,6 @@
 """Tests for headless JSON-RPC backend bridge used by native macOS SwiftUI UI."""
 
+import os
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _config_sandbox  # noqa: E402,F401  (isolates config.json; precedes app imports)
 from backend_rpc import _dispatch, _snapshot_state
 from config import Config
 
@@ -83,9 +86,20 @@ class TestBackendRpc(unittest.TestCase):
                     out = _dispatch(
                         self.mock_device,
                         "set_cors_settings",
-                        {"mode": "allow_all", "origins": ["http://test.localhost:8005/"]},
+                        {"mode": "allow_all", "origins": temp_cfg.default_cors_origins + ["http://test.localhost:8005/"]},
                     )
                     self.assertEqual(out["cors_mode"], "allow_all")
+                    self.assertEqual(
+                        out["cors_allowed_origins"], out["cors_default_origins"] + ["http://test.localhost:8005"]
+                    )
+                    self.assertIn("https://fonebiz.fonepay.com", out["cors_default_origins"])
+
+                    # The frontend sends the full visible list; a default left out is removed.
+                    out = _dispatch(
+                        self.mock_device,
+                        "set_cors_settings",
+                        {"mode": "allowlist", "origins": ["http://test.localhost:8005"]},
+                    )
                     self.assertEqual(out["cors_allowed_origins"], ["http://test.localhost:8005"])
 
     def test_check_ota_exposes_no_download_parameters(self):

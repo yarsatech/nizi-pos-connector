@@ -44,7 +44,39 @@ socketio = SocketIO(
     # Transport-level Origin enforcement mirrors the REST CORS policy.
     cors_allowed_origins=lambda origin, environ=None: is_origin_allowed(origin),
     async_mode="threading",
+    # Waitress cannot hand a raw socket to a WebSocket upgrade, so every upgrade attempt
+    # failed with HTTP 500 before the client fell back. Stay on HTTP long-polling.
+    allow_upgrades=False,
 )
+
+
+class _LoopbackHostGuard:
+    """Outermost WSGI layer: refuse non-loopback ``Host`` headers on every path.
+
+    Flask-SocketIO answers ``/socket.io/`` in its own middleware, ahead of Flask's
+    ``before_request``, so without this layer a DNS-rebinding page could still open an
+    Engine.IO session. The namespace ``connect`` handler would refuse it, but the guard
+    belongs at the transport boundary.
+    """
+
+    _BODY = b'{"success": false, "error": "Host not allowed"}'
+
+    def __init__(self, wsgi_app):
+        self.wsgi_app = wsgi_app
+
+    def __call__(self, environ, start_response):
+        host = environ.get("HTTP_HOST")
+        if not is_host_allowed(host):
+            logger.warning("Blocked request with non-loopback Host header: %.80s", host or "")
+            start_response(
+                "421 Misdirected Request",
+                [("Content-Type", "application/json"), ("Content-Length", str(len(self._BODY)))],
+            )
+            return [self._BODY]
+        return self.wsgi_app(environ, start_response)
+
+
+app.wsgi_app = _LoopbackHostGuard(app.wsgi_app)
 
 device = DeviceManager()
 

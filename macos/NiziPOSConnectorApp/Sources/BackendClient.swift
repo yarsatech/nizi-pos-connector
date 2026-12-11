@@ -78,6 +78,8 @@ final class BackendClient: ObservableObject {
     @Published var isCustomApiKey: Bool = false
     @Published var corsMode: String = "allowlist"
     @Published var corsAllowedOrigins: [String] = []
+    /// Bundled with the release and always allowed; shown but not removable.
+    @Published var corsDefaultOrigins: [String] = []
     @Published var logFilePath: String = ""
 
     @Published var availablePorts: [SerialPortInfo] = []
@@ -367,6 +369,7 @@ final class BackendClient: ObservableObject {
         isCustomApiKey = s["is_custom_api_key"] as? Bool ?? false
         if let mode = s["cors_mode"] as? String { corsMode = mode }
         if let origins = s["cors_allowed_origins"] as? [String] { corsAllowedOrigins = origins }
+        if let defaults = s["cors_default_origins"] as? [String] { corsDefaultOrigins = defaults }
         if let lf = s["log_file"] as? String { logFilePath = lf }
 
         if let fwInfo = s["firmware_update_info"] as? [String: Any] {
