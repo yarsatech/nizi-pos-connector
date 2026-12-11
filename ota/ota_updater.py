@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import json
 from typing import Optional
 import logging
 import os
@@ -13,7 +14,6 @@ import time
 import zipfile
 
 from config import (
-    INSTALL_BACKUP_DIR_PREFIX,
     MAIN_EXE_BASENAME,
     OTA_HELPER_CAPTION,
     OTA_STAGING_DIR_PREFIX,
@@ -25,6 +25,14 @@ logger = logging.getLogger("nizi_pos_connector.ota_updater")
 
 # Exit code when the operator declines (or the OS refuses) privilege elevation.
 EXIT_ELEVATION_REFUSED = 3
+
+# Swap journal and work areas, all inside the install directory so that every move of the
+# swap is a same-volume rename. The journal records the phase and the entries being replaced;
+# the next updater run reads it to roll back or finish an interrupted swap.
+SWAP_JOURNAL_NAME = ".nizi-ota-swap.json"
+SWAP_INCOMING_NAME = ".nizi-ota-incoming"
+SWAP_BACKUP_NAME = ".nizi-ota-backup"
+_SWAP_WORK_ENTRIES = frozenset({SWAP_JOURNAL_NAME, SWAP_INCOMING_NAME, SWAP_BACKUP_NAME})
 
 
 def _configure_logger(log_file: Optional[str]):
@@ -92,6 +100,8 @@ def _preserve_installed_entry(
     runs from inside the install directory and therefore cannot replace its own executable;
     a helper running from the download staging directory replaces the installed copy.
     """
+    if entry in _SWAP_WORK_ENTRIES:
+        return True
     if is_mac_bundle:
         return False
     lower = entry.lower()
@@ -527,21 +537,94 @@ def _terminate_running_app(target_dir: str, updater_exe_name: str, owner_uid: Op
         logger.warning("Failed to terminate app processes: %s", e)
 
 
-def _restore_backup(
-    target_dir: str,
-    backup_dir: str,
-    updater_exe_name_lower: str,
-    is_mac_bundle: bool,
-    *,
-    preserve_updater: bool = True,
-) -> None:
-    """Remove partially installed files and move the backup back into *target_dir*."""
+def _write_journal(target_dir: str, state: dict) -> None:
+    """Atomically replace the swap journal (write, fsync, rename)."""
+    path = os.path.join(target_dir, SWAP_JOURNAL_NAME)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _read_journal(target_dir: str) -> Optional[dict]:
+    path = os.path.join(target_dir, SWAP_JOURNAL_NAME)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError):
+        logger.warning("Swap journal is unreadable; treating the swap as interrupted mid-rename.")
+        return {"phase": "swapping"}
+    return state if isinstance(state, dict) else {"phase": "swapping"}
+
+
+def _remove_journal(target_dir: str) -> None:
+    for name in (SWAP_JOURNAL_NAME, SWAP_JOURNAL_NAME + ".tmp"):
+        try:
+            os.unlink(os.path.join(target_dir, name))
+        except FileNotFoundError:
+            pass
+
+
+def _restore_backup(target_dir: str, old_entries: Optional[list], new_entries: Optional[list]) -> None:
+    """Put every backed-up entry back, removing what the interrupted swap installed.
+
+    An entry present in the backup was moved out, so its name in *target_dir* now holds new
+    content. A name listed in *new_entries* but not in *old_entries* was introduced by the
+    update. Everything else (old entries not yet moved, preserved entries such as the
+    uninstaller) stays untouched. Without a readable journal only names that also exist in the
+    backup are replaced.
+    """
+    backup_dir = os.path.join(target_dir, SWAP_BACKUP_NAME)
+    backed_up = set(os.listdir(backup_dir)) if os.path.isdir(backup_dir) else set()
+    introduced = set(new_entries or ()) - set(old_entries or ())
     for entry in os.listdir(target_dir):
-        if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle, preserve_updater=preserve_updater):
+        if entry in _SWAP_WORK_ENTRIES:
             continue
-        _safe_delete_entry(os.path.join(target_dir, entry))
-    for entry in os.listdir(backup_dir):
+        if entry in backed_up or entry in introduced:
+            path = os.path.join(target_dir, entry)
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.unlink(path)
+    for entry in backed_up:
         _move_with_retry(os.path.join(backup_dir, entry), os.path.join(target_dir, entry))
+    shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def recover_interrupted_swap(target_dir: str) -> Optional[str]:
+    """Resolve a swap left behind by a terminated updater.
+
+    Returns ``"discarded"`` (interrupted while copying; the old install was never touched),
+    ``"restored"`` (interrupted mid-swap; the previous version is back), ``"completed"``
+    (the new version was fully in place; leftovers removed) or ``None`` (nothing to do).
+    """
+    state = _read_journal(target_dir)
+    incoming = os.path.join(target_dir, SWAP_INCOMING_NAME)
+    if state is None:
+        # No journal: an incoming copy can only be a leftover from before the journal existed.
+        if os.path.isdir(incoming):
+            shutil.rmtree(incoming, ignore_errors=True)
+        return None
+    phase = state.get("phase")
+    logger.warning("Found an interrupted update (phase %s); recovering.", phase)
+    if phase == "swapping":
+        _restore_backup(target_dir, state.get("old_entries"), state.get("new_entries"))
+        if _is_macos_app_bundle(target_dir):
+            _finalize_macos_bundle(target_dir)
+        outcome = "restored"
+    elif phase == "installed":
+        outcome = "completed"
+    else:
+        outcome = "discarded"
+    shutil.rmtree(incoming, ignore_errors=True)
+    shutil.rmtree(os.path.join(target_dir, SWAP_BACKUP_NAME), ignore_errors=True)
+    _remove_journal(target_dir)
+    logger.info("Interrupted update recovery: %s.", outcome)
+    return outcome
 
 
 def _sha256_file(path: str) -> str:
@@ -578,6 +661,8 @@ def _apply_update(
     backup_dir: Optional[str] = None
     staging_dir: Optional[str] = None
     try:
+        # A previous run that was terminated mid-swap is resolved before a new swap starts.
+        recover_interrupted_swap(target_dir)
         staging_dir = tempfile.mkdtemp(prefix=OTA_STAGING_DIR_PREFIX)
         extract_root = os.path.join(staging_dir, "extract")
         os.makedirs(extract_root, exist_ok=True)
@@ -609,34 +694,50 @@ def _apply_update(
             else (_resolve_main_exe_path(target_dir) or os.path.join(target_dir, MAIN_EXE_BASENAME))
         )
 
-        # Backup lives in system temp so the install parent (/Applications, /opt, Program Files)
-        # need not be writable.
-        backup_dir = tempfile.mkdtemp(prefix=INSTALL_BACKUP_DIR_PREFIX)
-        logger.info("Backing up current install to: %s", backup_dir)
-        for entry in os.listdir(target_dir):
-            if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle, preserve_updater=preserve_updater):
-                continue
-            src = os.path.join(target_dir, entry)
-            if log_file_abs and os.path.abspath(src).lower() == log_file_abs.lower():
-                continue
-            _move_with_retry(src, os.path.join(backup_dir, entry))
-
-        logger.info("Installing new files into: %s", target_dir)
+        # 1. Copy the new version into the install directory (slow; the old install is intact
+        #    and an interruption here only leaves an incoming copy to discard).
+        incoming = os.path.join(target_dir, SWAP_INCOMING_NAME)
+        if os.path.lexists(incoming):
+            shutil.rmtree(incoming)
+        _write_journal(target_dir, {"phase": "staging", "version": new_version})
+        os.makedirs(incoming)
+        logger.info("Copying new files into: %s", incoming)
         for entry in os.listdir(app_root):
             # Never overwrite a running in-place updater or the Inno Setup uninstaller.
             if _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle, preserve_updater=preserve_updater):
                 continue
-            _copy_entry_preserving_symlinks(os.path.join(app_root, entry), os.path.join(target_dir, entry))
+            _copy_entry_preserving_symlinks(os.path.join(app_root, entry), os.path.join(incoming, entry))
 
         # Archives built before the updater shipped in OTA bundles lack it: carry it forward.
         updater_rel = os.path.join("Contents", "MacOS", updater_exe_name) if is_mac_bundle else updater_exe_name
-        new_updater = os.path.join(target_dir, updater_rel)
-        old_updater = os.path.join(backup_dir, updater_rel)
-        if not os.path.exists(new_updater) and os.path.exists(old_updater):
+        new_updater = os.path.join(incoming, updater_rel)
+        old_updater = os.path.join(target_dir, updater_rel)
+        if not preserve_updater and not os.path.exists(new_updater) and os.path.exists(old_updater):
             os.makedirs(os.path.dirname(new_updater), exist_ok=True)
             shutil.copy2(old_updater, new_updater)
         if os.name == "posix" and os.path.isfile(new_updater):
             os.chmod(new_updater, 0o755)
+
+        # 2. Swap by same-volume renames: old entries into the backup, new entries into place.
+        old_entries = [
+            entry for entry in os.listdir(target_dir)
+            if not _preserve_installed_entry(entry, updater_exe_name_lower, is_mac_bundle, preserve_updater=preserve_updater)
+            and not (log_file_abs and os.path.abspath(os.path.join(target_dir, entry)).lower() == log_file_abs.lower())
+        ]
+        backup_dir = os.path.join(target_dir, SWAP_BACKUP_NAME)
+        if os.path.lexists(backup_dir):
+            shutil.rmtree(backup_dir)
+        os.makedirs(backup_dir)
+        new_entries = os.listdir(incoming)
+        _write_journal(target_dir, {
+            "phase": "swapping", "version": new_version, "old_entries": old_entries, "new_entries": new_entries,
+        })
+        logger.info("Swapping %d entries in: %s", len(old_entries), target_dir)
+        for entry in old_entries:
+            _move_with_retry(os.path.join(target_dir, entry), os.path.join(backup_dir, entry))
+        for entry in new_entries:
+            _move_with_retry(os.path.join(incoming, entry), os.path.join(target_dir, entry))
+        os.rmdir(incoming)
 
         if is_mac_bundle:
             _finalize_macos_bundle(target_dir)
@@ -646,8 +747,11 @@ def _apply_update(
         if os.name == "posix" and os.path.isfile(main_exe_path):
             os.chmod(main_exe_path, 0o755)
 
+        # 3. Commit: from here an interruption only leaves the backup to delete.
+        _write_journal(target_dir, {"phase": "installed", "version": new_version})
         shutil.rmtree(backup_dir, ignore_errors=True)
         backup_dir = None
+        _remove_journal(target_dir)
 
         if new_version:
             _update_windows_registry_version(new_version)
@@ -656,22 +760,18 @@ def _apply_update(
     except Exception as e:
         logger.exception("OTA update failed")
         _show_error_box(str(e))
-        if backup_dir and os.path.isdir(backup_dir):
-            try:
-                _restore_backup(
-                    target_dir, backup_dir, updater_exe_name_lower, is_mac_bundle, preserve_updater=preserve_updater
-                )
-                if is_mac_bundle:
-                    _finalize_macos_bundle(target_dir)
-                shutil.rmtree(backup_dir, ignore_errors=True)
+        try:
+            outcome = recover_interrupted_swap(target_dir)
+            if outcome == "restored":
                 logger.info("Previous install restored.")
-            except Exception:
-                # Keep the backup: it is the only intact copy of the previous install.
-                logger.exception("Rollback failed; previous install preserved at %s", backup_dir)
-                _show_error_box(
-                    "Update rollback failed. The previous installation is preserved at:\n"
-                    f"{backup_dir}"
-                )
+        except Exception:
+            # Keep the journal and backup: the next updater run retries the recovery.
+            logger.exception("Rollback failed; previous install preserved in %s", os.path.join(target_dir, SWAP_BACKUP_NAME))
+            _show_error_box(
+                "Update rollback failed. The previous installation is preserved at:\n"
+                f"{os.path.join(target_dir, SWAP_BACKUP_NAME)}\n"
+                "It is restored automatically on the next update attempt."
+            )
         return 1
     finally:
         if staging_dir and os.path.isdir(staging_dir):

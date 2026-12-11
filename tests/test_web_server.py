@@ -5,12 +5,12 @@ import os
 import sys
 import json
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 # Add project root to sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from web_server import app, device, reset_rate_limits
+from web_server import app, reset_rate_limits
 from config import config, Config
 
 
@@ -24,6 +24,42 @@ class TestWebServerRoutes(unittest.TestCase):
         self.api_key = config.api_key
         self.headers = {"X-API-Key": self.api_key}
         self.client = app.test_client()
+
+    def test_dashboard_loads_no_third_party_script(self):
+        # The Socket.IO client is served from the app itself; the CSP admits no script host.
+        res = self.client.get("/")
+        self.assertEqual(res.status_code, 200)
+        page = res.get_data(as_text=True)
+        self.assertNotRegex(page, r'<script[^>]+src="https?://')
+        self.assertIn('src="/static/vendor/socket.io.min.js"', page)
+        csp = res.headers["Content-Security-Policy"]
+        script_src = next(d for d in csp.split(";") if d.strip().startswith("script-src"))
+        self.assertNotIn("http", script_src)
+
+        vendored = self.client.get("/static/vendor/socket.io.min.js")
+        self.assertEqual(vendored.status_code, 200)
+        self.assertIn(b"Socket.IO v4.7.5", vendored.data[:200])
+        vendored.close()
+
+    def test_firefox_extension_preflight_is_answered_without_key(self):
+        # Firefox sends a CORS preflight from moz-extension:// even with host permission
+        # granted; the extension's requests only proceed if it succeeds.
+        origin = "moz-extension://6b3c0f6e-2f4a-4a8e-9a39-0e3c1f6d2a11"
+        res = self.client.options("/api/command", headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,x-api-key",
+        })
+        self.assertLess(res.status_code, 300)
+        self.assertEqual(res.headers.get("Access-Control-Allow-Origin"), origin)
+        allowed = res.headers.get("Access-Control-Allow-Headers", "").lower()
+        self.assertIn("x-api-key", allowed)
+        self.assertIn("content-type", allowed)
+        self.assertIn("POST", res.headers.get("Access-Control-Allow-Methods", ""))
+
+        res = self.client.get("/api/status", headers={"Origin": origin, **self.headers})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.headers.get("Access-Control-Allow-Origin"), origin)
 
     def test_api_auth_required(self):
         # Unauthenticated request should fail with 401

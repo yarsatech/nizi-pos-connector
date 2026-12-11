@@ -322,16 +322,6 @@ jobs:
           PY
           done
 
-      - name: Write checksums for every published file
-        run: |
-          # One line per file, by file name, so `sha256sum -c SHA256SUMS.txt` works next to
-          # the downloaded assets.
-          find assets -type f ! -name SHA256SUMS.txt -print0 | sort -z \
-            | while IFS= read -r -d '' f; do (cd "$(dirname "$f")" && sha256sum "$(basename "$f")"); done \
-            > SHA256SUMS.txt
-          mv SHA256SUMS.txt assets/SHA256SUMS.txt
-          cat assets/SHA256SUMS.txt
-
       - name: Create draft release
         run: |
           FLAGS=(--draft --verify-tag --title "Nizi POS Connector $TAG" --generate-notes)

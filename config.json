@@ -12,7 +12,6 @@
 	"ota_http_user_agent": "nizi-pos-connector-ota",
 	"ota_temp_dir_name": "nizi-pos-connector-ota-temp",
 	"ota_staging_dir_prefix": "nizi-pos-connector-ota-staging",
-	"install_backup_dir_prefix": "nizi-pos-connector-ota-backup",
 	"cors_mode": "allowlist",
 	"cors_allowed_origins": [
 		"https://globalime.innovationnxt.com",

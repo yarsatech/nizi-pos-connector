@@ -34,7 +34,6 @@ _DIST_DEFAULTS: dict = {
     "ota_http_user_agent": "Nizi-POS-Connector-OTA",
     "ota_temp_dir_name": "nizi_pos_connector_ota",
     "ota_staging_dir_prefix": "nizi_pos_connector_ota_staging_",
-    "install_backup_dir_prefix": "NiziPOSConnector_backup_",
     "cors_mode": "allowlist",
     "cors_allowed_origins": [],
 }
@@ -108,7 +107,6 @@ UPDATE_ERROR_CAPTION = UPDATE_WINDOW_TITLE
 OTA_HELPER_CAPTION = f"{APP_NAME} OTA Update"
 OTA_TEMP_DIR_NAME = _dist_str("ota_temp_dir_name")
 OTA_STAGING_DIR_PREFIX = _dist_str("ota_staging_dir_prefix")
-INSTALL_BACKUP_DIR_PREFIX = _dist_str("install_backup_dir_prefix")
 
 
 def embedded_github_repo() -> str:

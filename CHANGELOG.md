@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Manifests are accepted only over HTTPS with a 64-hex SHA-256 digest; archives failing verification are deleted from staging.
   - The JSON-RPC `install_ota` method takes no parameters and installs only the update found by the preceding `check_ota`, removing caller-controlled download URLs.
   - The updater backs up the installation, rolls back on failure, retains the backup if rollback fails, and never relaunches the application from an elevated process. Refused elevation exits with code `3` and leaves the installation unchanged.
+  - The new version is copied into the installation directory before the swap, and the swap is rename-only. A journal (`.nizi-ota-swap.json`) records each phase; the next updater run restores the previous version after an interrupted swap, discards an interrupted copy, or completes the cleanup after a committed one.
   - OTA archives ship `ota-updater`; the application runs the helper from the verified archive, so each release is installed by its own updater and the installed helper is replaced. Publishing refuses archives without it. Installations upgraded from 2.1.x receive the new helper on their first OTA update after 2.2.0.
 - **Local API Hardening (OWASP ASVS V2.2 / V3.4 / V5.1 / V7.4):**
   - Failed-auth throttling is partitioned by caller origin, preventing a hostile page or extension from locking out the native POS integration.
@@ -42,6 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - `Host` header restricted to loopback authorities (DNS-rebinding defence); the dashboard's own loopback origin is permitted in allowlist mode.
   - Socket.IO sessions are revoked when the API key is regenerated or replaced.
   - Failed-auth throttle tables are bounded (LRU) with the origin component truncated, preventing memory exhaustion by rotating `Origin` values.
+  - The dashboard loads the Socket.IO client from `static/vendor/` instead of a CDN; the CSP `script-src` no longer admits an external host.
 - **OTA Privilege Boundary (CWE-367 / CWE-59 / CWE-732):**
   - The elevated helper verifies a private copy of the archive against the digest pinned by its unelevated parent and refuses to run without one.
   - The elevated helper terminates only the invoking user's processes and opens its log without following symbolic links.
@@ -66,6 +68,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Amounts with thousands separators are parsed as the full value; command text fields are stripped of control characters and the `**` delimiter.
   - Revenue FCGO keeps the armed session across the success-page navigation; Sutra receipt polling is bound to its session and capped at 5 minutes.
   - Content scripts orphaned by an extension update report a reload instruction; app requests time out after 8 seconds; several connector tabs are supported.
+  - Sutra, Sutrarajaswa and Revenue FCGO receive the page's WebSocket frames from a MAIN-world content script; the former inline script injection was blocked by the Manifest V3 extension CSP, so WebSocket settlements were never observed in Chrome.
+  - Fonepay status payloads carrying `status` as a plain string (for example `{"status":"SUCCESS","prn":...}`) are evaluated with their transaction identifier instead of being discarded.
+  - Page `WebSocket` and `EventSource` wrappers keep the native constants (`OPEN`, `CLOSED`, ...), which page clients compare `readyState` against.
+  - The extension repository verifies the built packages end to end: Chromium (every supported site, App API and serial mode with a simulated CH340 port, popup) and Firefox (popup and payment flows), against simulated merchant pages and a simulated desktop app.
 
 ### Added
 - UI-agnostic OTA service (`ota/service.py`) shared by the PyQt6 tray and the SwiftUI frontend, with SemVer-correct comparison (`ota/versioning.py`) and repository resolution (`ota/repository.py`).

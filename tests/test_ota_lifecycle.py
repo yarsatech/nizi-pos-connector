@@ -4,7 +4,6 @@ and In-Place Upgrade Engine against ISO 25010 & OWASP Security Standards.
 """
 
 import hashlib
-import io
 import json
 import os
 import sys
@@ -14,7 +13,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from config import INSTALL_BACKUP_DIR_PREFIX, OTA_TEMP_DIR_NAME
+from config import OTA_TEMP_DIR_NAME
 from ota.github import UpdateInfo, parse_update_info
 from ota.ota_updater import (
     EXIT_ELEVATION_REFUSED,
@@ -27,6 +26,7 @@ from ota.ota_updater import (
     _terminate_posix_app_processes,
     main as ota_updater_main,
 )
+import ota.ota_updater as ota_updater_module
 from ota.repository import git_origin_repo, normalize_github_repo
 from ota.service import (
     OtaService,
@@ -563,30 +563,125 @@ class TestOtaUpdaterProcess(unittest.TestCase):
         self.assertEqual((self.target / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"OLD_MAIN")
         self.assertTrue((self.target / "_internal" / "old_only.txt").exists())
 
+    def _main_exe(self):
+        return self.target / f"NiziPOSConnector{_EXE_SUFFIX}"
+
+    def _fail_moving_new_entries(self, after: int = 1):
+        """_move_with_retry that fails once the swap starts moving incoming entries into place."""
+        real_move = ota_updater_module._move_with_retry
+        state = {"incoming_moves": 0}
+
+        def move(src, dst, **kwargs):
+            if ota_updater_module.SWAP_INCOMING_NAME in Path(src).parts:
+                state["incoming_moves"] += 1
+                if state["incoming_moves"] > after:
+                    raise OSError("power loss")
+            return real_move(src, dst, **kwargs)
+
+        return MagicMock(side_effect=move)
+
     @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
-    def test_failed_rollback_preserves_backup(self):
-        created = []
-        real_mkdtemp = tempfile.mkdtemp
-
-        def tracking_mkdtemp(*args, **kwargs):
-            path = real_mkdtemp(*args, **kwargs)
-            created.append(path)
-            return path
-
-        with patch("ota.ota_updater.tempfile.mkdtemp", side_effect=tracking_mkdtemp):
-            rc, _ = self._run(
-                _copy_entry_preserving_symlinks=MagicMock(side_effect=OSError("disk full")),
-                _restore_backup=MagicMock(side_effect=OSError("locked")),
-            )
+    def test_failure_mid_swap_restores_previous_version(self):
+        rc, _ = self._run(_move_with_retry=self._fail_moving_new_entries(after=1))
         self.assertEqual(rc, 1)
-        backups = [Path(p) for p in created if Path(p).name.startswith(INSTALL_BACKUP_DIR_PREFIX)]
-        self.assertEqual(len(backups), 1)
-        try:
-            self.assertEqual((backups[0] / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"OLD_MAIN")
-        finally:
-            import shutil
-            shutil.rmtree(backups[0], ignore_errors=True)
+        self.assertEqual(self._main_exe().read_bytes(), b"OLD_MAIN")
+        self.assertTrue((self.target / "_internal" / "old_only.txt").exists())
+        self.assertFalse((self.target / "_internal" / "new_only.txt").exists())
+        for work in ota_updater_module._SWAP_WORK_ENTRIES:
+            self.assertFalse((self.target / work).exists(), work)
 
+    @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
+    def test_failed_rollback_keeps_backup_and_next_run_recovers(self):
+        rc, _ = self._run(
+            _move_with_retry=self._fail_moving_new_entries(after=1),
+            _restore_backup=MagicMock(side_effect=OSError("locked")),
+        )
+        self.assertEqual(rc, 1)
+        backup = self.target / ota_updater_module.SWAP_BACKUP_NAME
+        self.assertEqual((backup / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"OLD_MAIN")
+        self.assertTrue((self.target / ota_updater_module.SWAP_JOURNAL_NAME).exists())
+
+        # The next updater run resolves the interrupted swap before installing again.
+        self.assertEqual(ota_updater_module.recover_interrupted_swap(str(self.target)), "restored")
+        self.assertEqual(self._main_exe().read_bytes(), b"OLD_MAIN")
+        self.assertTrue((self.target / "_internal" / "old_only.txt").exists())
+        self.assertFalse(backup.exists())
+
+    def _simulate_interrupted_swap(self, moved_out, moved_in):
+        """State left by a kill mid-swap: some old entries in the backup, some new ones in place."""
+        backup = self.target / ota_updater_module.SWAP_BACKUP_NAME
+        backup.mkdir()
+        old_entries = [e for e in os.listdir(self.target)
+                       if e not in (f"ota-updater{_EXE_SUFFIX}",) and not e.startswith("unins") and not e.startswith(".")]
+        (self.target / ota_updater_module.SWAP_JOURNAL_NAME).write_text(
+            json.dumps({"phase": "swapping", "version": "2.3.0", "old_entries": old_entries,
+                        "new_entries": sorted(set(moved_out) | set(moved_in))}), encoding="utf-8")
+        for name in moved_out:
+            os.replace(self.target / name, backup / name)
+        for name, content in moved_in.items():
+            (self.target / name).write_bytes(content)
+
+    def test_recovery_after_kill_mid_swap_restores_exact_previous_install(self):
+        self._simulate_interrupted_swap(
+            moved_out=[f"NiziPOSConnector{_EXE_SUFFIX}"],
+            moved_in={f"NiziPOSConnector{_EXE_SUFFIX}": b"NEW_MAIN", "new_top_level.dat": b"NEW"},
+        )
+        self.assertEqual(ota_updater_module.recover_interrupted_swap(str(self.target)), "restored")
+        self.assertEqual(self._main_exe().read_bytes(), b"OLD_MAIN")
+        # Not yet moved when the swap stopped: untouched.
+        self.assertEqual((self.target / "_internal" / "old_only.txt").read_text(encoding="utf-8"), "stale")
+        self.assertFalse((self.target / "new_top_level.dat").exists())
+        self.assertEqual((self.target / f"ota-updater{_EXE_SUFFIX}").read_bytes(), b"INSTALLED_UPDATER")
+        if _IS_WINDOWS:
+            self.assertEqual((self.target / "unins000.exe").read_bytes(), b"INNO_UNINSTALLER")
+        for work in ota_updater_module._SWAP_WORK_ENTRIES:
+            self.assertFalse((self.target / work).exists(), work)
+
+    def test_corrupt_journal_restores_only_backed_up_entries(self):
+        self._simulate_interrupted_swap(
+            moved_out=[f"NiziPOSConnector{_EXE_SUFFIX}"],
+            moved_in={f"NiziPOSConnector{_EXE_SUFFIX}": b"NEW_MAIN"},
+        )
+        (self.target / ota_updater_module.SWAP_JOURNAL_NAME).write_text("{truncated", encoding="utf-8")
+        self.assertEqual(ota_updater_module.recover_interrupted_swap(str(self.target)), "restored")
+        self.assertEqual(self._main_exe().read_bytes(), b"OLD_MAIN")
+        self.assertTrue((self.target / "_internal" / "old_only.txt").exists())
+
+    def test_interruption_while_copying_leaves_install_untouched(self):
+        incoming = self.target / ota_updater_module.SWAP_INCOMING_NAME
+        incoming.mkdir()
+        (incoming / f"NiziPOSConnector{_EXE_SUFFIX}").write_bytes(b"NEW_PARTIAL")
+        (self.target / ota_updater_module.SWAP_JOURNAL_NAME).write_text('{"phase": "staging"}', encoding="utf-8")
+        self.assertEqual(ota_updater_module.recover_interrupted_swap(str(self.target)), "discarded")
+        self.assertEqual(self._main_exe().read_bytes(), b"OLD_MAIN")
+        self.assertFalse(incoming.exists())
+
+    def test_interruption_after_commit_keeps_new_version(self):
+        backup = self.target / ota_updater_module.SWAP_BACKUP_NAME
+        backup.mkdir()
+        (backup / f"NiziPOSConnector{_EXE_SUFFIX}").write_bytes(b"OLD_MAIN")
+        self._main_exe().write_bytes(b"NEW_MAIN")
+        (self.target / ota_updater_module.SWAP_JOURNAL_NAME).write_text('{"phase": "installed"}', encoding="utf-8")
+        self.assertEqual(ota_updater_module.recover_interrupted_swap(str(self.target)), "completed")
+        self.assertEqual(self._main_exe().read_bytes(), b"NEW_MAIN")
+        self.assertFalse(backup.exists())
+
+    def test_no_journal_means_nothing_to_recover(self):
+        self.assertIsNone(ota_updater_module.recover_interrupted_swap(str(self.target)))
+        self.assertEqual(self._main_exe().read_bytes(), b"OLD_MAIN")
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
+    def test_next_update_recovers_interrupted_swap_then_installs(self):
+        self._simulate_interrupted_swap(
+            moved_out=[f"NiziPOSConnector{_EXE_SUFFIX}"],
+            moved_in={f"NiziPOSConnector{_EXE_SUFFIX}": b"HALF_NEW"},
+        )
+        rc, _ = self._run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._main_exe().read_bytes(), b"NEW_MAIN")
+        self.assertFalse((self.target / "_internal" / "old_only.txt").exists())
+        for work in ota_updater_module._SWAP_WORK_ENTRIES:
+            self.assertFalse((self.target / work).exists(), work)
 
 if __name__ == "__main__":
     unittest.main()
