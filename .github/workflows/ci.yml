@@ -1,14 +1,21 @@
 name: CI
 
 on:
+  # Branches are tested through their pull request; pushes are built only on main.
   push:
     branches:
       - main
-      - "feat/**"
   pull_request:
     branches:
       - main
   workflow_dispatch:
+
+# A newer push to the same pull request cancels its older run, so scarce macOS
+# runners are not spent on superseded commits. Every other run has a group of its
+# own, so runs on main never cancel one another.
+concurrency:
+  group: ci-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: true
 
 # Least privilege: CI only reads the repository.
 permissions:

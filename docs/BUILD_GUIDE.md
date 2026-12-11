@@ -70,7 +70,7 @@ Produces `.deb`, `.rpm` and Arch `.pkg.tar.zst` packages in `dist/`.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs the test suite on Windows, Linux and macOS for every push to `main` or `feat/**` and every pull request. The extension is tested by its own repository's CI.
+`.github/workflows/ci.yml` runs the test suite on Windows, Linux and macOS for every push to `main` and every pull request; a newer push to a pull request cancels its older run. The extension is tested by its own repository's CI.
 
 ## Releasing
 
