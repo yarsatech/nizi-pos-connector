@@ -377,6 +377,25 @@ class TestWebServerRoutes(unittest.TestCase):
                 res = self.client.get("/api/status", headers={**self.headers, "Host": host})
                 self.assertEqual(res.status_code, 200)
 
+    def test_non_loopback_host_is_rejected_on_socketio_transport(self):
+        """The Engine.IO handshake is answered outside Flask's before_request; the Host
+        guard must still refuse a rebinding page before a transport session opens."""
+        url = "/socket.io/?EIO=4&transport=polling"
+        res = self.client.get(url, headers={"Host": "attacker.example:9121"})
+        self.assertEqual(res.status_code, 421)
+        self.assertNotIn(b"sid", res.data)
+        res = self.client.get(url, headers={"Host": "127.0.0.1:9121"})
+        self.assertEqual(res.status_code, 200)
+        self.assertIn(b"sid", res.data)
+
+    def test_socketio_does_not_offer_websocket_upgrade(self):
+        """Waitress cannot serve WebSocket upgrades; the handshake must not advertise one,
+        or every client connection triggers a failing upgrade (HTTP 500)."""
+        res = self.client.get("/socket.io/?EIO=4&transport=polling", headers={"Host": "127.0.0.1:9121"})
+        self.assertEqual(res.status_code, 200)
+        handshake = json.loads(res.get_data(as_text=True)[1:])  # strip Engine.IO "open" packet type
+        self.assertEqual(handshake["upgrades"], [])
+
     def test_dashboard_origin_is_allowed_in_allowlist_mode(self):
         """The dashboard served by this server may call its own API (POST carries Origin)."""
         res = self.client.get("/api/status", headers={**self.headers, "Origin": "http://127.0.0.1:9121"})
