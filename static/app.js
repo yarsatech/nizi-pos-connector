@@ -31,6 +31,20 @@ async function saveApiKey() {
         showToast("Invalid API Key format", "error");
         return;
     }
+
+    // Verify before persisting: a rejected key must not be stored or close the dialog.
+    const verdict = await verifyApiKey(key);
+    if (verdict !== "ok") {
+        const messages = {
+            unauthorized: "Unauthorized API key. Please verify the token.",
+            throttled: "Too many failed attempts. Wait a minute and try again.",
+            unreachable: "Cannot reach the Nizi POS Connector service.",
+        };
+        showToast(messages[verdict] || messages.unreachable, "error");
+        input.select();
+        return;
+    }
+
     localStorage.setItem(API_KEY_STORAGE, key);
     try {
         localStorage.removeItem(API_KEY_STORAGE_LEGACY);
@@ -38,17 +52,25 @@ async function saveApiKey() {
     apiKey = key;
     loadClientConfig();
     document.getElementById("setupModal").classList.remove("active");
-    
+
     // Connect SocketIO with the new key
     connectSocket();
-    
+
     showToast("API Key saved!", "success");
     addLog("API Key updated manually.", "info");
-    
-    // Retry initial status
-    const res = await refreshStatus();
-    if (res && res.success === false) {
-        showToast("Unauthorized API key. Please verify the token.", "error");
+    refreshStatus();
+}
+
+/** Returns "ok", "unauthorized", "throttled" or "unreachable". */
+async function verifyApiKey(key) {
+    try {
+        const res = await fetch("/api/status", { headers: { "X-API-Key": key } });
+        if (res.ok) return "ok";
+        if (res.status === 401) return "unauthorized";
+        if (res.status === 429) return "throttled";
+        return "unreachable";
+    } catch (_e) {
+        return "unreachable";
     }
 }
 
@@ -58,6 +80,8 @@ function showSetupModal() {
 
 function connectSocket() {
     if (!apiKey) return;
+    // The token is sent at connect time: reconnect so a changed key takes effect.
+    if (socket.connected) socket.disconnect();
     socket.auth = { token: apiKey };
     socket.connect();
 }
@@ -340,6 +364,7 @@ function escapeHtml(text) {
 function showToast(message, type = "info", duration = 3000) {
     const container = document.getElementById("toastContainer");
     const toast = document.createElement("div");
+    toast.className = `toast ${type}`;
     const icons = {
         success: "check_circle",
         error: "cancel",
@@ -374,11 +399,10 @@ function openWhatsAppSupport() {
 }
 
 async function loadClientConfig() {
+    // /client-config requires the key; without one the built-in support links are kept.
+    if (!apiKey) return;
     try {
-        const headers = {};
-        if (apiKey) {
-            headers["X-API-Key"] = apiKey;
-        }
+        const headers = { "X-API-Key": apiKey };
         const res = await fetch("/client-config", { method: "GET", headers });
         if (!res.ok) return;
         const data = await res.json();
