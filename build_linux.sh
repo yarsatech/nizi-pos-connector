@@ -155,15 +155,9 @@ EOF
 #!/bin/bash
 set -e
 if [ "\$1" = "purge" ]; then
+  # Per-user data (API key, settings) under each home directory belongs to the users and is
+  # never removed by the package manager.
   rm -rf "${INSTALL_PREFIX}"
-  for user_home in /home/*; do
-    if [ -d "\$user_home/.config/Nizi POS Connector" ]; then
-      rm -rf "\$user_home/.config/Nizi POS Connector"
-    fi
-  done
-  if [ -d "/root/.config/Nizi POS Connector" ]; then
-    rm -rf "/root/.config/Nizi POS Connector"
-  fi
 fi
 if command -v update-desktop-database &>/dev/null; then
   update-desktop-database /usr/share/applications
@@ -273,15 +267,8 @@ if command -v update-desktop-database &>/dev/null; then
     update-desktop-database /usr/share/applications
 fi
 if [ "\$1" = "0" ]; then
+    # Per-user data under home directories is left to its owners.
     rm -rf "${INSTALL_PREFIX}"
-    for user_home in /home/*; do
-        if [ -d "\$user_home/.config/Nizi POS Connector" ]; then
-            rm -rf "\$user_home/.config/Nizi POS Connector"
-        fi
-    done
-    if [ -d "/root/.config/Nizi POS Connector" ]; then
-        rm -rf "/root/.config/Nizi POS Connector"
-    fi
 fi
 
 %files
@@ -392,15 +379,8 @@ post_install() {
 }
 post_upgrade() { post_install; }
 post_remove() {
+  # Per-user data under home directories is left to its owners.
   rm -rf "${INSTALL_PREFIX}"
-  for user_home in /home/*; do
-    if [ -d "\$user_home/.config/Nizi POS Connector" ]; then
-      rm -rf "\$user_home/.config/Nizi POS Connector"
-    fi
-  done
-  if [ -d "/root/.config/Nizi POS Connector" ]; then
-    rm -rf "/root/.config/Nizi POS Connector"
-  fi
   if command -v update-desktop-database &>/dev/null; then
     update-desktop-database /usr/share/applications
   fi
@@ -410,7 +390,8 @@ EOF
     mkdir -p "$OUTPUT_DIR"
     pushd "$PKGDIR" > /dev/null
     find . -not -name '.PKGINFO' -not -name '.INSTALL' -not -type d -print0 \
-    | tar --zstd -cf "../../${OUTPUT_DIR}/${PKG_FILENAME}" --null -T - --transform 's|^\./||' .PKGINFO .INSTALL
+    | tar --zstd -cf "../../${OUTPUT_DIR}/${PKG_FILENAME}" --owner=0 --group=0 --numeric-owner \
+        --null -T - --transform 's|^\./||' .PKGINFO .INSTALL
     popd > /dev/null
     
     echo "✅ Done: ${OUTPUT_DIR}/${PKG_FILENAME}"

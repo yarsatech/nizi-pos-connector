@@ -127,11 +127,20 @@ class Config:
         """Load configuration from disk, creating defaults if missing."""
         if not self.config_dir.exists():
             self.config_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            # Holds the API key and the application log: owner-only.
+            try:
+                os.chmod(self.config_dir, 0o700)
+            except OSError as e:
+                logger.warning("Could not restrict permissions on %s: %s", self.config_dir, e)
 
         if self.config_file.exists():
             try:
                 with open(self.config_file, "r") as f:
-                    self._config = json.load(f)
+                    loaded = json.load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("config.json must contain a JSON object")
+                self._config = loaded
             except Exception as e:
                 logger.error(f"Failed to load config: {e}")
                 self._config = {}
@@ -161,16 +170,31 @@ class Config:
                 self._api_key_cache = None
         return self._api_key_cache
 
+    def add_api_key_listener(self, callback) -> None:
+        """Register ``callback()`` to run after the API key changes (used to revoke sessions)."""
+        listeners = self.__dict__.setdefault("_api_key_listeners", [])
+        if callback not in listeners:
+            listeners.append(callback)
+
+    def _notify_api_key_changed(self) -> None:
+        for callback in list(self.__dict__.get("_api_key_listeners", [])):
+            try:
+                callback()
+            except Exception:
+                logger.exception("API key change listener failed")
+
     def regenerate_api_key(self) -> str:
         """Regenerate and persist a new installation API key."""
         from security import regenerate_api_key
         self._api_key_cache = regenerate_api_key(self.config_dir)
+        self._notify_api_key_changed()
         return self._api_key_cache
 
     def set_custom_api_key(self, custom_key: str) -> str:
         """Set and persist a verified integration API key."""
         from security import save_custom_api_key
         self._api_key_cache = save_custom_api_key(self.config_dir, custom_key)
+        self._notify_api_key_changed()
         return self._api_key_cache
 
     @property

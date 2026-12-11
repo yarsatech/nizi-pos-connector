@@ -5,6 +5,7 @@ Starts the Flask web server (background thread) and the system tray UI (main thr
 """
 
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import sys
 
@@ -26,7 +27,11 @@ from config import APP_NAME, APP_VERSION, config
 # Ensure log directory exists
 log_file = config.config_dir / "app.log"
 is_headless = "--headless" in sys.argv
-log_handlers = [logging.FileHandler(log_file, encoding="utf-8")]
+if os.name == "posix" and not log_file.exists():
+    # Create owner-only before the handler opens it (the default umask yields 0644).
+    os.close(os.open(log_file, os.O_WRONLY | os.O_CREAT, 0o600))
+# Bounded on disk: 2 MiB per file, three generations.
+log_handlers = [RotatingFileHandler(log_file, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")]
 if not is_headless:
     log_handlers.append(logging.StreamHandler(sys.stdout))
 logging.basicConfig(
@@ -36,6 +41,40 @@ logging.basicConfig(
     handlers=log_handlers,
 )
 logger = logging.getLogger("nizi_pos_connector")
+
+
+def _log_unhandled(exc_type, exc, tb):
+    """PyQt6 aborts the process on an exception escaping a slot unless a hook is installed:
+    log it and keep the tray app running."""
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc, tb)
+        return
+    logger.critical("Unhandled exception", exc_info=(exc_type, exc, tb))
+
+
+def _log_thread_exception(args):
+    if args.exc_type is SystemExit:
+        return
+    logger.critical(
+        "Unhandled exception in thread %s",
+        getattr(args.thread, "name", "?"),
+        exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+    )
+
+
+sys.excepthook = _log_unhandled
+import threading as _threading  # noqa: E402
+
+_threading.excepthook = _log_thread_exception
+
+
+def _disconnect_with_timeout(device, timeout_s: float = 3.0) -> None:
+    """Release the serial port before exit without letting a stuck transfer hang shutdown."""
+    worker = _threading.Thread(target=device.disconnect, daemon=True, name="shutdown-disconnect")
+    worker.start()
+    worker.join(timeout_s)
+    if worker.is_alive():
+        logger.warning("Device disconnect did not finish within %.0fs; exiting anyway.", timeout_s)
 
 # ── Resolve paths when running as frozen exe ─────────────────────────────
 
@@ -99,11 +138,17 @@ def main():
 
     # Start web server in a background thread
     try:
-        server_thread = start_server_thread()
+        start_server_thread()
         logger.info(f"Web server thread started -> http://{config.server_host}:{config.server_port}")
-    except Exception as e:
-        logger.error(f"Failed to start web server: {e}")
-        # On macOS bundle failure, we might want to alert the user or just keep the tray running
+    except OSError as e:
+        from PyQt6.QtWidgets import QMessageBox
+        from web_server import port_in_use_message
+
+        message = port_in_use_message(e)
+        logger.error(message)
+        # Browser extensions depend on the local service: tell the operator instead of
+        # running a tray app that silently serves nothing.
+        QMessageBox.critical(None, APP_NAME, message)
 
     # Get the shared device manager from the web server module
     device = get_device_manager()
@@ -127,7 +172,7 @@ def main():
         
         if dlg.is_accepted:
             logger.info("Shutting down …")
-            device.disconnect()
+            _disconnect_with_timeout(device)
             os._exit(0)  # Ensure all threads are terminated immediately
 
     # Create the floating PyQt UI
@@ -145,7 +190,7 @@ def main():
 
         def on_update_launched():
             logger.info("OTA helper launched; exiting so it can replace installed files.")
-            device.disconnect()
+            _disconnect_with_timeout(device)
             os._exit(0)
 
         update_manager = UpdateManager(

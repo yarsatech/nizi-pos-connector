@@ -167,12 +167,13 @@ USER_ID=$(id -u "$CURRENT_USER")
 
 echo "Current logged-in user: $CURRENT_USER (UID: $USER_ID)"
 
-# 4. Grant active user ownership for frictionless OTA updates and launch GUI agent
+# 4. The bundle stays root:wheel: the LaunchAgent starts it for every user, so no single user
+#    may be able to modify it. OTA updates of a root-owned bundle prompt for administrator
+#    approval. Re-assert ownership in case an earlier version handed it to a user.
+if [ -d "/Applications/NiziPOSConnector.app" ]; then
+    chown -R root:wheel "/Applications/NiziPOSConnector.app" || true
+fi
 if [ "$CURRENT_USER" != "loginwindow" ] && [ -n "$CURRENT_USER" ]; then
-    if [ -d "/Applications/NiziPOSConnector.app" ]; then
-        chown -R "$CURRENT_USER:admin" "/Applications/NiziPOSConnector.app" 2>/dev/null || \
-            chown -R "$CURRENT_USER" "/Applications/NiziPOSConnector.app" || true
-    fi
     # Unload existing launch agent first to avoid duplicate load errors
     echo "Unloading existing LaunchAgent (if any) as $CURRENT_USER..."
     launchctl bootout "gui/$USER_ID" "$PLIST_PATH" >/dev/null 2>&1 || \

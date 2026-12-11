@@ -1,3 +1,4 @@
+import logging
 import math
 from pathlib import Path
 import sys
@@ -50,6 +51,8 @@ from theme_support import (
     get_theme_tokens,
     prefers_light_theme,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_asset_path(filename: str) -> str:
@@ -1331,6 +1334,28 @@ class SettingsDialog(QDialog):
                 f"border-radius: 10px; padding: 3px 10px 3px 20px;"
             )
 
+    @staticmethod
+    def _flash_button_text(button, text: str, restore: str, ms: int = 2000) -> None:
+        """Show *text* on *button*, then *restore* it. The timer is the button's child, so it
+        dies with the dialog and can never fire into a deleted widget."""
+        button.setText(text)
+        timer = QTimer(button)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda: button.setText(restore))
+        timer.timeout.connect(timer.deleteLater)
+        timer.start(ms)
+
+    def _apply_key_change(self, change, button, done_text: str, restore: str) -> None:
+        """Run a key change; report failure on the button instead of raising into Qt."""
+        try:
+            change()
+        except Exception:
+            logger.exception("API key change failed")
+            self._flash_button_text(button, "Key Update Failed", restore, 3000)
+            return
+        self._update_key_badge()
+        self._flash_button_text(button, done_text, restore)
+
     def _revert_to_auto_key(self):
         prompt = ModernPromptDialog(
             parent=self,
@@ -1344,10 +1369,9 @@ class SettingsDialog(QDialog):
         if not prompt.is_accepted:
             return
 
-        self.config.regenerate_api_key()
-        self._update_key_badge()
-        self.btn_revert_auto_key.setText("Key Restored!")
-        QTimer.singleShot(2000, lambda: self.btn_revert_auto_key.setText("Revert to Auto Key"))
+        self._apply_key_change(
+            self.config.regenerate_api_key, self.btn_revert_auto_key, "Key Restored!", "Revert to Auto Key"
+        )
 
     def _regenerate_key(self):
         prompt = ModernPromptDialog(
@@ -1362,10 +1386,9 @@ class SettingsDialog(QDialog):
         if not prompt.is_accepted:
             return
 
-        self.config.regenerate_api_key()
-        self._update_key_badge()
-        self.btn_regenerate_key.setText("Key Regenerated!")
-        QTimer.singleShot(2000, lambda: self.btn_regenerate_key.setText("Regenerate Key"))
+        self._apply_key_change(
+            self.config.regenerate_api_key, self.btn_regenerate_key, "Key Regenerated!", "Regenerate Key"
+        )
 
     def _set_custom_key(self):
         dlg = CustomApiKeyDialog(self)
@@ -1385,10 +1408,10 @@ class SettingsDialog(QDialog):
         if not prompt.is_accepted:
             return
 
-        self.config.set_custom_api_key(dlg.custom_key)
-        self._update_key_badge()
-        self.btn_set_custom_key.setText("Key Saved!")
-        QTimer.singleShot(2000, lambda: self.btn_set_custom_key.setText("Set Custom Key…"))
+        custom_key = dlg.custom_key
+        self._apply_key_change(
+            lambda: self.config.set_custom_api_key(custom_key), self.btn_set_custom_key, "Key Saved!", "Set Custom Key…"
+        )
 
     def _on_cors_mode_changed(self, is_allowlist_checked: bool):
         self.origins_list.setEnabled(is_allowlist_checked)
@@ -1400,8 +1423,7 @@ class SettingsDialog(QDialog):
         clipboard = QGuiApplication.clipboard()
         if clipboard:
             clipboard.setText(self.config.api_key or "")
-            self.btn_copy_key.setText("Copied")
-            QTimer.singleShot(2000, lambda: self.btn_copy_key.setText("Copy Key"))
+            self._flash_button_text(self.btn_copy_key, "Copied", "Copy Key")
 
     def _persist_cors_from_ui(self):
         mode = "allow_all" if self.cors_segmented.currentIndex() == 1 else "allowlist"

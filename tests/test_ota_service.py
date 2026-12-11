@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import time
+import subprocess
 import unittest
 import zipfile
 from pathlib import Path
@@ -251,6 +252,11 @@ class TestUpdaterStaging(unittest.TestCase):
         self.assertEqual(spawned, self.staging / self.updater.name)
         self.assertEqual(Path(popen.call_args[0][0][0]), spawned)
         self.assertEqual(popen.call_args[1]["cwd"], str(self.staging))
+        argv = popen.call_args[0][0]
+        self.assertEqual(argv[argv.index("--sha256") + 1], staged.info.sha256)
+        # Never inherit stdio: in headless mode stdout is the JSON-RPC channel.
+        for stream in ("stdin", "stdout", "stderr"):
+            self.assertIs(popen.call_args[1][stream], subprocess.DEVNULL)
 
     def test_launch_falls_back_when_staging_is_not_executable(self):
         staged = self._staged({f"ota-updater{self.ext}": b"NEW_UPDATER"})

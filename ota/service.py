@@ -179,9 +179,18 @@ def launch_updater(
         str(log_file),
         "--new-version",
         staged.info.latest_version,
+        "--sha256",
+        staged.info.sha256,
     ]
 
-    popen_kwargs: dict = {"close_fds": True}
+    # The helper must never inherit the caller's stdio: in headless mode stdout is the
+    # JSON-RPC channel to the SwiftUI frontend.
+    popen_kwargs: dict = {
+        "close_fds": True,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
     if os.name == "posix":
         # Survive termination of the frontend process group that requested the update.
         popen_kwargs["start_new_session"] = True

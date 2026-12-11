@@ -43,8 +43,12 @@ def _ota_service() -> OtaService:
 def _emit(payload: dict[str, Any]) -> None:
     line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     with _STDOUT_LOCK:
-        sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            # Frontend has gone away; stdin EOF follows and ends the process.
+            logger.warning("Frontend pipe closed; dropping %s", payload.get("event") or payload.get("id"))
 
 
 def _snapshot_state(device) -> dict[str, Any]:
@@ -214,7 +218,14 @@ def _dispatch(device, method: str, params: dict[str, Any]) -> Any:
 def run_headless_rpc() -> int:
     """Start headless Waitress + DeviceManager and process stdin JSON-RPC until EOF."""
     logger.info("Starting headless RPC backend (%s v%s)...", APP_NAME, APP_VERSION)
-    start_server_thread()
+    server_error: str | None = None
+    try:
+        start_server_thread()
+    except OSError as exc:
+        from web_server import port_in_use_message
+
+        server_error = port_in_use_message(exc)
+        logger.error(server_error)
     device = get_device_manager()
 
     original_cb = device._on_status_change
@@ -227,13 +238,27 @@ def run_headless_rpc() -> int:
     device.set_status_callback(_on_status)
     device.start_auto_connect()
 
-    _emit({"event": "ready", "data": _snapshot_state(device)})
+    ready = _snapshot_state(device)
+    if server_error:
+        ready["server_error"] = server_error
+    _emit({"event": "ready", "data": ready})
 
     def _handle_line(raw_line: str) -> None:
-        req = json.loads(raw_line)
+        try:
+            req = json.loads(raw_line)
+        except ValueError:
+            logger.warning("Ignoring malformed RPC line (%d chars)", len(raw_line))
+            _emit({"id": None, "ok": False, "error": "Malformed JSON request"})
+            return
+        if not isinstance(req, dict):
+            _emit({"id": None, "ok": False, "error": "RPC request must be a JSON object"})
+            return
         req_id = req.get("id")
         method = req.get("method", "")
         params = req.get("params") or {}
+        if not isinstance(params, dict):
+            _emit({"id": req_id, "ok": False, "error": "RPC params must be a JSON object"})
+            return
         try:
             result = _dispatch(device, method, params)
             _emit({"id": req_id, "ok": True, "result": result})
@@ -241,8 +266,9 @@ def run_headless_rpc() -> int:
             logger.exception("RPC error in %s", method)
             _emit({"id": req_id, "ok": False, "error": str(exc)})
 
-    for line in sys.stdin:
-        text = line.strip()
+    # Read bytes and decode leniently: one invalid UTF-8 byte must not end the loop.
+    for raw in sys.stdin.buffer:
+        text = raw.decode("utf-8", errors="replace").strip()
         if not text:
             continue
         # Run potentially blocking serial/network RPCs in worker threads

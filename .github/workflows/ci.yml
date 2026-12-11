@@ -10,6 +10,10 @@ on:
       - main
   workflow_dispatch:
 
+# Least privilege: CI only reads the repository.
+permissions:
+  contents: read
+
 env:
   PYTHON_VERSION: "3.14"
 

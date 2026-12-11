@@ -151,8 +151,9 @@ class TrayApp(QObject):
         threading.Thread(target=_do, daemon=True).start()
 
     def _on_disconnect(self):
-        """Menu: Disconnect device."""
-        self._device.disconnect()
+        """Menu: Disconnect device (off the GUI thread: it waits for any transfer in progress)."""
+        import threading
+        threading.Thread(target=self._device.disconnect, daemon=True, name="tray-disconnect").start()
 
     def _on_toggle_ui(self):
         """Menu: Show the native popup UI."""
@@ -168,10 +169,13 @@ class TrayApp(QObject):
     def _on_exit(self):
         """Menu: Quit the application."""
         logger.info("Tray: quit requested")
+        if self._on_quit:
+            # Exits the process when confirmed; returning means the operator cancelled.
+            self._on_quit()
+            logger.info("Tray: quit cancelled")
+            return
         self._stopped = True
         self._tray_icon.hide()
-        if self._on_quit:
-            self._on_quit()
 
     def _build_menu(self):
         menu = QMenu()

@@ -123,6 +123,23 @@ final class BackendClient: ObservableObject {
     private var nextId: Int = 1
     private var pending: [Int: CheckedContinuation<[String: Any], Error>] = [:]
     private var feedbackClearTask: Task<Void, Never>?
+    private var isShuttingDown = false
+    private var restartAttempts = 0
+    private static let maxRestartAttempts = 5
+
+    /// Upper bound for one RPC; long transfers get more time. A call never waits forever.
+    private static func timeoutSeconds(for method: String) -> Double {
+        switch method {
+        case "install_ota": return 900
+        case "upload_wallpaper": return 240
+        case "upload_image", "check_ota", "get_languages", "build_language_url": return 90
+        default: return 30
+        }
+    }
+
+    private static func backendError(_ message: String, code: Int = 3) -> NSError {
+        NSError(domain: "NiziBackend", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
 
     var hasBuzzer: Bool {
         let norm = (deviceId ?? "").uppercased().replacingOccurrences(of: "_", with: "")
@@ -138,11 +155,13 @@ final class BackendClient: ObservableObject {
 
     func start() {
         guard process == nil else { return }
+        isShuttingDown = false
+        // A write to a backend that just exited must surface as an error, not kill the app.
+        signal(SIGPIPE, SIG_IGN)
 
         let proc = Process()
         let inPipe = Pipe()
         let outPipe = Pipe()
-        let errPipe = Pipe()
 
         if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
             let bundledBackend = execDir.appendingPathComponent("nizi-pos-backend")
@@ -178,7 +197,12 @@ final class BackendClient: ObservableObject {
 
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        // The backend logs to app.log; an undrained stderr pipe would block it once full.
+        proc.standardError = FileHandle.nullDevice
+        proc.terminationHandler = { [weak self] finished in
+            let status = finished.terminationStatus
+            Task { @MainActor in self?.backendTerminated(finished, status: status) }
+        }
 
         self.process = proc
         self.stdinPipe = inPipe
@@ -210,16 +234,58 @@ final class BackendClient: ObservableObject {
                 await self.checkOta()
             }
         } catch {
+            process = nil
+            stdinPipe = nil
             showFeedback("Backend failed to start: \(error.localizedDescription)", isError: true)
         }
     }
 
     func shutdown() {
-        stdinPipe?.fileHandleForWriting.closeFile()
+        isShuttingDown = true
+        try? stdinPipe?.fileHandleForWriting.close()
         if let p = process, p.isRunning {
             p.terminate()
         }
         process = nil
+        stdinPipe = nil
+        failAllPending("The app is shutting down.")
+    }
+
+    /// Fails every waiting call so no view awaits a reply that can never arrive.
+    private func failAllPending(_ message: String) {
+        let waiting = pending
+        pending.removeAll()
+        for (_, cont) in waiting {
+            cont.resume(throwing: Self.backendError(message))
+        }
+    }
+
+    private func backendTerminated(_ proc: Process, status: Int32) {
+        guard proc === process else { return }  // a previous, already replaced process
+        process = nil
+        stdinPipe = nil
+        connected = false
+        failAllPending("The local service stopped.")
+        guard !isShuttingDown else { return }
+
+        restartAttempts += 1
+        if restartAttempts > Self.maxRestartAttempts {
+            showFeedback("The local service keeps stopping. Check the log file, then restart the app.", isError: true)
+            return
+        }
+        showFeedback("The local service stopped (exit \(status)). Restarting…", isError: true)
+        let delaySeconds = min(30, 1 << restartAttempts)
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+            guard let self, !self.isShuttingDown, self.process == nil else { return }
+            self.start()
+        }
+    }
+
+    private func expireCall(_ reqId: Int, method: String) {
+        if let cont = pending.removeValue(forKey: reqId) {
+            cont.resume(throwing: Self.backendError("\(method) did not respond in time.", code: 4))
+        }
     }
 
     private func handleIncoming(_ payload: [String: Any]) {
@@ -227,6 +293,12 @@ final class BackendClient: ObservableObject {
             let data = payload["data"] as? [String: Any] ?? [:]
             switch event {
             case "ready", "status_changed":
+                if event == "ready" {
+                    restartAttempts = 0
+                    if let serverError = data["server_error"] as? String {
+                        showFeedback(serverError, isError: true)
+                    }
+                }
                 applyState(data)
                 if connected {
                     Task { await self.queryDeviceSettings() }
@@ -255,8 +327,8 @@ final class BackendClient: ObservableObject {
 
     @discardableResult
     func call(_ method: String, params: [String: Any] = [:]) async throws -> [String: Any] {
-        guard let pipe = stdinPipe else {
-            throw NSError(domain: "NiziBackend", code: 2, userInfo: [NSLocalizedDescriptionKey: "Backend is not running."])
+        guard let pipe = stdinPipe, process?.isRunning == true else {
+            throw Self.backendError("Backend is not running.", code: 2)
         }
         let reqId = nextId
         nextId += 1
@@ -264,10 +336,22 @@ final class BackendClient: ObservableObject {
         let reqObj: [String: Any] = ["id": reqId, "method": method, "params": params]
         var data = try JSONSerialization.data(withJSONObject: reqObj)
         data.append(0x0A)
+        let timeout = Self.timeoutSeconds(for: method)
 
         return try await withCheckedThrowingContinuation { cont in
             pending[reqId] = cont
-            pipe.fileHandleForWriting.write(data)
+            do {
+                // Throwing write: EPIPE from a dead backend becomes an error, not a crash.
+                try pipe.fileHandleForWriting.write(contentsOf: data)
+            } catch {
+                pending.removeValue(forKey: reqId)
+                cont.resume(throwing: Self.backendError("Backend is not running.", code: 2))
+                return
+            }
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                self?.expireCall(reqId, method: method)
+            }
         }
     }
 

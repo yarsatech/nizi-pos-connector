@@ -17,6 +17,19 @@ from ota.firmware_api import check_update_available, extract_model_code
 
 logger = logging.getLogger(__name__)
 
+
+def _restore_timeout(ser, timeout) -> None:
+    """Restore a port's read timeout; the device may have been unplugged mid-transfer."""
+    try:
+        ser.timeout = timeout
+    except Exception as exc:
+        logger.debug("Could not restore serial timeout (port gone?): %s", exc)
+
+
+def _frame_verb(frame: str) -> str:
+    """First field of a serial frame (its verb), for logs that must not record payloads."""
+    return (frame or "").split("**", 1)[0][:32]
+
 DEVICE_ID_COMMAND = "DEVICE_ID"
 FIRMWARE_ID_COMMAND = "FIRMWARE_ID"
 # Hardware IDs: `NIZIPOSB3X` / `NIZIPOS_B3X` / `NIZI_POS_B3X` (X = 0–9) — UART protocol.
@@ -260,20 +273,24 @@ class DeviceManager:
         """Start a background thread that polls for the device if disconnected."""
         def _poll():
             while True:
-                if self._auto_connect and time.time() > self._auto_connect_suspend_until:
-                    if not self.connected:
-                        port = self.auto_detect()
-                        if port and not self.connected:
-                            self.connect(port)
-                    else:
-                        # Check if the currently connected port is physically still attached
-                        active_ports = [p.device for p in serial.tools.list_ports.comports()]
-                        if self.port not in active_ports:
-                            logger.warning(f"Device physically unplugged: {self.port}")
-                            self.disconnect()
+                try:
+                    if self._auto_connect and time.time() > self._auto_connect_suspend_until:
+                        if not self.connected:
+                            port = self.auto_detect()
+                            if port and not self.connected:
+                                self.connect(port)
+                        else:
+                            # Check if the currently connected port is physically still attached
+                            active_ports = [p.device for p in serial.tools.list_ports.comports()]
+                            if self.port not in active_ports:
+                                logger.warning(f"Device physically unplugged: {self.port}")
+                                self.disconnect()
+                except Exception:
+                    # A driver or enumeration error must never end auto-connect for the session.
+                    logger.exception("Auto-connect poll failed; retrying")
                 time.sleep(3)
-                
-        t = threading.Thread(target=_poll, daemon=True)
+
+        t = threading.Thread(target=_poll, daemon=True, name="auto-connect")
         t.start()
 
     # ── Connection ──────────────────────────────────────────────────────
@@ -601,11 +618,15 @@ class DeviceManager:
                 self._serial.reset_input_buffer()
                 self._serial.write((valid_cmd + "\n").encode("utf-8"))
                 self._serial.flush()
-                logger.info(f"Sent: {valid_cmd}")
-                
+                # Payment frames carry amounts, merchant names and QR payloads: the log keeps
+                # only the verb at INFO; full frames are DEBUG-only.
+                logger.info("Sent: %s (%d chars)", _frame_verb(valid_cmd), len(valid_cmd))
+                logger.debug("Sent frame: %r", valid_cmd)
+
                 # Read response line
                 response = self._serial.readline().decode("utf-8", errors="ignore").strip()
-                logger.info(f"  <- {response!r}")
+                logger.info("  <- %s", _frame_verb(response) or "(no reply)")
+                logger.debug("  <- frame: %r", response)
                 
                 # Check for expected ACK
                 expected_ack = self._get_expected_ack(command)
@@ -818,12 +839,11 @@ class DeviceManager:
 
             except Exception as exc:
                 logger.error(f"Image upload error: {exc}")
-                ser.timeout = orig_timeout
                 self._teardown_locked(f"I/O error: {exc}")
                 return {"success": False, "error": str(exc)}
             finally:
                 if self._serial is ser:
-                    ser.timeout = orig_timeout
+                    _restore_timeout(ser, orig_timeout)
 
     def upload_image(self, jpeg_data: bytes) -> dict:
         """Upload a JPEG image for real-time display (START_RTIMAGE)."""
@@ -938,7 +958,9 @@ class DeviceManager:
 
             except Exception as exc:
                 logger.error(f"Wallpaper upload error: {exc}")
+                self._teardown_locked(f"I/O error: {exc}")
                 return {"success": False, "error": str(exc)}
             finally:
-                ser.timeout = orig_timeout
+                if self._serial is ser:
+                    _restore_timeout(ser, orig_timeout)
 

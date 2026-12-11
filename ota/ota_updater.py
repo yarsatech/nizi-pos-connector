@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 from typing import Optional
 import logging
 import os
@@ -31,11 +32,22 @@ def _configure_logger(log_file: Optional[str]):
         return
     try:
         os.makedirs(os.path.dirname(log_file), exist_ok=True)
+        if os.name == "posix":
+            # The log lives in the invoking user's directory; an elevated (root) helper must not
+            # follow a symlink planted there, or it would append to an arbitrary system file.
+            fd = os.open(log_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            import stat as _stat
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise OSError("updater log path is not a regular file")
+            file_handler: logging.Handler = logging.StreamHandler(os.fdopen(fd, "a", encoding="utf-8"))
+        else:
+            file_handler = logging.FileHandler(log_file, encoding="utf-8")
         logging.basicConfig(
             level=logging.INFO,
             format="%(asctime)s  %(levelname)-7s  %(name)s  %(message)s",
             datefmt="%H:%M:%S",
-            handlers=[logging.FileHandler(log_file, encoding="utf-8"), logging.StreamHandler(sys.stdout)],
+            handlers=[file_handler, logging.StreamHandler(sys.stdout)],
         )
     except Exception:
         pass
@@ -54,10 +66,16 @@ def _show_error_box(text: str, caption: str = OTA_HELPER_CAPTION):
             pass
     elif sys.platform.startswith("darwin"):
         try:
-            clean_text = text.replace('"', '\\"')
-            clean_caption = caption.replace('"', '\\"')
+            # Text travels as argv, never inside the AppleScript source (no quoting/injection).
             subprocess.run(
-                ["osascript", "-e", f'display alert "{clean_caption}" message "{clean_text}" as critical'],
+                [
+                    "osascript",
+                    "-e", "on run argv",
+                    "-e", "display alert (item 1 of argv) message (item 2 of argv) as critical",
+                    "-e", "end run",
+                    caption,
+                    text,
+                ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -141,20 +159,6 @@ def _restart_app(exe_path: str, target_dir: str) -> None:
         subprocess.Popen(["open", "-n", bundle_path])
         return
     subprocess.Popen([exe_path], cwd=target_dir)
-
-
-def _get_console_user() -> Optional[str]:
-    """Return active macOS GUI username, if any."""
-    if not sys.platform.startswith("darwin"):
-        return None
-    try:
-        res = subprocess.run(["stat", "-f", "%Su", "/dev/console"], capture_output=True, text=True)
-        user = (res.stdout or "").strip()
-        if res.returncode == 0 and user and user != "loginwindow":
-            return user
-    except Exception:
-        pass
-    return None
 
 
 def _is_dir_writable(path: str) -> bool:
@@ -277,8 +281,13 @@ def _terminate_posix_app_processes(
     target_dir: str,
     main_exe_name: str,
     updater_exe_name: str,
+    owner_uid: Optional[int] = None,
 ) -> None:
-    """Terminate running target app / backend processes without killing this updater or parent."""
+    """Terminate the invoking user's app / backend processes, never this updater or its parent.
+
+    An elevated helper runs as root; ``owner_uid`` restricts it to the user who requested the
+    update so other users' sessions on a shared machine are left running.
+    """
     my_pid = os.getpid()
     parent_pid = os.getppid()
     search_terms = [main_exe_name]
@@ -288,7 +297,8 @@ def _terminate_posix_app_processes(
     candidate_pids: set[int] = set()
     for term in search_terms:
         try:
-            res = subprocess.run(["pgrep", "-f", term], capture_output=True, text=True)
+            cmd = ["pgrep", "-f", term] if owner_uid is None else ["pgrep", "-U", str(owner_uid), "-f", term]
+            res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode == 0:
                 for tok in res.stdout.splitlines():
                     tok = tok.strip()
@@ -326,16 +336,20 @@ def _terminate_posix_app_processes(
             logger.warning("Failed to terminate PID %s: %s", pid, e)
 
 
-def _finalize_macos_bundle(target_dir: str, console_user: Optional[str] = None) -> None:
-    """Strip quarantine, ensure user ownership if elevated, and re-sign bundle seal."""
+def _finalize_macos_bundle(target_dir: str) -> None:
+    """Strip quarantine, keep a root-installed bundle root-owned, and re-sign the bundle seal.
+
+    The LaunchAgent starts this bundle for every user, so it must not be writable by any one
+    of them; updates of a root-owned bundle go through the elevated helper.
+    """
     try:
         subprocess.run(["xattr", "-cr", target_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
-    if console_user and os.geteuid() == 0:
+    if os.geteuid() == 0:
         try:
             subprocess.run(
-                ["chown", "-R", f"{console_user}:admin", target_dir],
+                ["chown", "-R", "root:wheel", target_dir],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -490,7 +504,7 @@ def _update_windows_registry_version(new_version: str):
         logger.error(f"Failed to update registry: {e}")
 
 
-def _terminate_running_app(target_dir: str, updater_exe_name: str) -> None:
+def _terminate_running_app(target_dir: str, updater_exe_name: str, owner_uid: Optional[int] = None) -> None:
     """Forcibly stop running app instances so installed files are unlocked."""
     logger.info("Terminating any running instances of %s...", MAIN_EXE_BASENAME)
     try:
@@ -506,7 +520,7 @@ def _terminate_running_app(target_dir: str, updater_exe_name: str) -> None:
                 )
         else:
             _terminate_posix_app_processes(
-                target_dir, MAIN_EXE_BASENAME.replace(".exe", ""), updater_exe_name
+                target_dir, MAIN_EXE_BASENAME.replace(".exe", ""), updater_exe_name, owner_uid
             )
         time.sleep(0.5)  # allow the OS to release file locks
     except Exception as e:
@@ -530,6 +544,14 @@ def _restore_backup(
         _move_with_retry(os.path.join(backup_dir, entry), os.path.join(target_dir, entry))
 
 
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def _apply_update(
     *,
     target_dir: str,
@@ -537,6 +559,8 @@ def _apply_update(
     main_exe_arg: Optional[str],
     log_file: Optional[str],
     new_version: Optional[str],
+    expected_sha256: Optional[str] = None,
+    owner_uid: Optional[int] = None,
 ) -> int:
     """Swap the installed application files for the archive contents, rolling back on failure.
 
@@ -546,11 +570,10 @@ def _apply_update(
     updater_exe_name_lower = updater_exe_name.lower()
     is_mac_bundle = _is_macos_app_bundle(target_dir)
     preserve_updater = _is_within(sys.executable, target_dir)
-    console_user = _get_console_user() if is_mac_bundle else None
     # Moving an open log file on Windows raises WinError 32, so it is never backed up.
     log_file_abs = os.path.abspath(log_file) if log_file else None
 
-    _terminate_running_app(target_dir, updater_exe_name)
+    _terminate_running_app(target_dir, updater_exe_name, owner_uid)
 
     backup_dir: Optional[str] = None
     staging_dir: Optional[str] = None
@@ -558,6 +581,17 @@ def _apply_update(
         staging_dir = tempfile.mkdtemp(prefix=OTA_STAGING_DIR_PREFIX)
         extract_root = os.path.join(staging_dir, "extract")
         os.makedirs(extract_root, exist_ok=True)
+
+        if expected_sha256:
+            # Copy into this process's private staging directory first and verify that copy:
+            # the download directory is user-writable, so an elevated helper must never read
+            # the archive from it after the digest check.
+            private_zip = os.path.join(staging_dir, "update.zip")
+            shutil.copyfile(update_zip, private_zip)
+            actual = _sha256_file(private_zip)
+            if actual.lower() != expected_sha256.strip().lower():
+                raise RuntimeError("Update archive digest mismatch; the update was not applied.")
+            update_zip = private_zip
 
         logger.info("Extracting update zip: %s", update_zip)
         _extract_update_zip(update_zip, extract_root)
@@ -605,7 +639,7 @@ def _apply_update(
             os.chmod(new_updater, 0o755)
 
         if is_mac_bundle:
-            _finalize_macos_bundle(target_dir, console_user=console_user)
+            _finalize_macos_bundle(target_dir)
 
         if not os.path.exists(main_exe_path):
             raise RuntimeError(f"Update failed validation: {MAIN_EXE_BASENAME} not found after install.")
@@ -628,7 +662,7 @@ def _apply_update(
                     target_dir, backup_dir, updater_exe_name_lower, is_mac_bundle, preserve_updater=preserve_updater
                 )
                 if is_mac_bundle:
-                    _finalize_macos_bundle(target_dir, console_user=console_user)
+                    _finalize_macos_bundle(target_dir)
                 shutil.rmtree(backup_dir, ignore_errors=True)
                 logger.info("Previous install restored.")
             except Exception:
@@ -652,9 +686,18 @@ def _launch_installed_app(target_dir: str, main_exe_arg: Optional[str]) -> None:
     )
     if exe and os.path.exists(exe):
         logger.info("Relaunching application: %s", exe)
-        _restart_app(exe, target_dir)
+        try:
+            _restart_app(exe, target_dir)
+            return
+        except Exception:
+            logger.exception("Relaunch of %s failed", exe)
     else:
         logger.error("Cannot relaunch: %s not found in %s", MAIN_EXE_BASENAME, target_dir)
+    # Without this the operator is left with no app and no explanation.
+    _show_error_box(
+        "Nizi POS Connector could not be restarted automatically. "
+        "Start it again from the Start menu, Applications folder or app launcher."
+    )
 
 
 def main() -> int:
@@ -665,6 +708,8 @@ def main() -> int:
     parser.add_argument("--log-file", required=False, help="Updater log file path")
     parser.add_argument("--new-version", required=False, help="Version being installed")
     # Internal: set on the privileged re-invocation, which installs but never relaunches.
+    parser.add_argument("--sha256", required=False, help="Expected SHA-256 of the update zip")
+    parser.add_argument("--owner-uid", type=int, required=False, help=argparse.SUPPRESS)
     parser.add_argument("--elevated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -681,12 +726,18 @@ def main() -> int:
         return 2
 
     if args.elevated:
+        if not args.sha256:
+            # Fail closed: an elevated helper only installs bytes pinned by its unelevated parent.
+            logger.error("Elevated update refused: no archive digest supplied.")
+            return 2
         return _apply_update(
             target_dir=target_dir,
             update_zip=update_zip,
             main_exe_arg=args.main_exe,
             log_file=args.log_file,
             new_version=args.new_version,
+            expected_sha256=args.sha256,
+            owner_uid=args.owner_uid,
         )
 
     try:
@@ -697,10 +748,19 @@ def main() -> int:
                 main_exe_arg=args.main_exe,
                 log_file=args.log_file,
                 new_version=args.new_version,
+                expected_sha256=args.sha256,
             )
         else:
             logger.info("Install directory requires administrator privileges; requesting elevation...")
-            elevated_argv = [sys.executable, "--target-dir", target_dir, "--update-zip", update_zip, "--elevated"]
+            # Pin the archive bytes before elevating (the app verified them against the
+            # manifest); the elevated helper re-verifies its private copy against this digest.
+            pinned_sha256 = args.sha256 or _sha256_file(update_zip)
+            elevated_argv = [
+                sys.executable, "--target-dir", target_dir, "--update-zip", update_zip,
+                "--sha256", pinned_sha256, "--elevated",
+            ]
+            if hasattr(os, "getuid"):
+                elevated_argv.extend(["--owner-uid", str(os.getuid())])
             for flag, value in (
                 ("--main-exe", args.main_exe),
                 ("--log-file", args.log_file),

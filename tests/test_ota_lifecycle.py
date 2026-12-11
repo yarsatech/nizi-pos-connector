@@ -499,14 +499,25 @@ class TestOtaUpdaterProcess(unittest.TestCase):
         self.assertEqual((self.target / f"ota-updater{_EXE_SUFFIX}").read_bytes(), b"INSTALLED_UPDATER")
         self.assertEqual((self.target / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"OLD_MAIN")
 
+    def _digest(self):
+        import hashlib
+        return hashlib.sha256(self.zip_path.read_bytes()).hexdigest()
+
     def test_elevated_invocation_never_relaunches(self):
         apply = MagicMock(return_value=0)
-        rc, mocks = self._run("--elevated", _apply_update=apply)
+        rc, mocks = self._run("--elevated", "--sha256", self._digest(), _apply_update=apply)
         self.assertEqual(rc, 0)
         apply.assert_called_once()
         mocks["_restart_app"].assert_not_called()
 
+    def test_elevated_invocation_without_digest_is_refused(self):
+        apply = MagicMock(return_value=0)
+        rc, _ = self._run("--elevated", _apply_update=apply)
+        self.assertNotEqual(rc, 0)
+        apply.assert_not_called()
+
     def test_privileged_install_relaunches_as_invoking_user(self):
+        expected = self._digest()
         elevate = MagicMock(return_value=0)
         launch = MagicMock()
         rc, _ = self._run(
@@ -515,8 +526,24 @@ class TestOtaUpdaterProcess(unittest.TestCase):
             _launch_installed_app=launch,
         )
         self.assertEqual(rc, 0)
-        self.assertIn("--elevated", elevate.call_args[0][0])
+        elevated_argv = elevate.call_args[0][0]
+        self.assertIn("--elevated", elevated_argv)
+        # The archive bytes are pinned before elevation.
+        self.assertEqual(elevated_argv[elevated_argv.index("--sha256") + 1], expected)
         launch.assert_called_once()
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
+    def test_digest_mismatch_leaves_install_untouched(self):
+        rc, _ = self._run("--sha256", "0" * 64)
+        self.assertEqual(rc, 1)
+        self.assertEqual((self.target / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"OLD_MAIN")
+        self.assertTrue((self.target / "_internal" / "old_only.txt").exists())
+
+    @unittest.skipIf(sys.platform.startswith("darwin"), "flat install layout (Windows/Linux)")
+    def test_matching_digest_installs(self):
+        rc, _ = self._run("--sha256", self._digest())
+        self.assertEqual(rc, 0)
+        self.assertEqual((self.target / f"NiziPOSConnector{_EXE_SUFFIX}").read_bytes(), b"NEW_MAIN")
 
     def test_refused_elevation_reports_and_restores_service(self):
         launch = MagicMock()
