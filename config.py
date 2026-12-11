@@ -206,21 +206,50 @@ class Config:
         """Operating CORS mode: 'allowlist' (default/restricted) or 'allow_all' (general)."""
         return str(self._config.get("cors_mode") or _DIST.get("cors_mode") or "allowlist").strip().lower()
 
+    @staticmethod
+    def _clean_origins(origins) -> list[str]:
+        """Strip, drop trailing slashes and empties, de-duplicate case-insensitively in order."""
+        seen: set[str] = set()
+        out: list[str] = []
+        for o in origins if isinstance(origins, list) else []:
+            cleaned = str(o).strip().rstrip("/")
+            if cleaned and cleaned.lower() not in seen:
+                seen.add(cleaned.lower())
+                out.append(cleaned)
+        return out
+
+    @property
+    def default_cors_origins(self) -> list[str]:
+        """Origins bundled with this release. Replaced on every update, never stored per user."""
+        return self._clean_origins(_DIST.get("cors_allowed_origins", []))
+
+    @property
+    def custom_cors_origins(self) -> list[str]:
+        """Origins the user added on top of the defaults (stored in the per-user config)."""
+        defaults = {o.lower() for o in self.default_cors_origins}
+        saved = self._clean_origins(self._config.get("cors_allowed_origins", []))
+        return [o for o in saved if o.lower() not in defaults]
+
     @property
     def cors_allowed_origins(self) -> list[str]:
-        """List of permitted browser Origins when in 'allowlist' mode."""
-        if "cors_allowed_origins" in self._config:
-            origins = self._config["cors_allowed_origins"]
-        else:
-            origins = _DIST.get("cors_allowed_origins", [])
-        return [str(o).strip().rstrip("/") for o in origins if str(o).strip()]
+        """Permitted browser Origins in 'allowlist' mode: the bundled defaults plus the user's
+        additions. A saved list adds to the defaults, so origins a later release adds apply to
+        every installation."""
+        return self.default_cors_origins + self.custom_cors_origins
 
     def set_cors_settings(self, mode: str, origins: list[str]) -> None:
-        """Update and persist CORS configuration to user config.json."""
+        """Persist the CORS mode and the user's additional origins.
+
+        Bundled defaults are not stored (they always apply); with no additions the key is
+        removed so the per-user file carries no copy of the defaults.
+        """
         self._config["cors_mode"] = mode.strip().lower()
-        self._config["cors_allowed_origins"] = [
-            str(o).strip().rstrip("/") for o in origins if str(o).strip()
-        ]
+        defaults = {o.lower() for o in self.default_cors_origins}
+        extra = [o for o in self._clean_origins(list(origins)) if o.lower() not in defaults]
+        if extra:
+            self._config["cors_allowed_origins"] = extra
+        else:
+            self._config.pop("cors_allowed_origins", None)
         self.save()
 
     @property

@@ -224,6 +224,16 @@ class TestSettingsDialog(unittest.TestCase):
             self.assertEqual(dlg.origins_list.count(), initial_count)
             mock_set.assert_called_once()
 
+        # Bundled defaults are listed but cannot be selected for removal
+        defaults = {o.lower() for o in config.default_cors_origins}
+        self.assertTrue(defaults)
+        for i in range(dlg.origins_list.count()):
+            item = dlg.origins_list.item(i)
+            if item.text().lower() in defaults:
+                self.assertFalse(item.flags() & Qt.ItemFlag.ItemIsSelectable, item.text())
+        dlg.origins_list.setCurrentRow(0)
+        self.assertEqual(dlg.origins_list.selectedItems(), [])
+
         # Test copy key
         clipboard = QGuiApplication.clipboard()
         with patch.object(clipboard, "setText") as mock_set:

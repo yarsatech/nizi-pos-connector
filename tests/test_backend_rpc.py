@@ -89,7 +89,11 @@ class TestBackendRpc(unittest.TestCase):
                         {"mode": "allow_all", "origins": ["http://test.localhost:8005/"]},
                     )
                     self.assertEqual(out["cors_mode"], "allow_all")
-                    self.assertEqual(out["cors_allowed_origins"], ["http://test.localhost:8005"])
+                    # Saved origins add to the bundled defaults, which are reported separately.
+                    self.assertEqual(
+                        out["cors_allowed_origins"], out["cors_default_origins"] + ["http://test.localhost:8005"]
+                    )
+                    self.assertIn("https://fonebiz.fonepay.com", out["cors_default_origins"])
 
     def test_check_ota_exposes_no_download_parameters(self):
         """The frontend learns only versions; URLs and digests stay inside the backend."""

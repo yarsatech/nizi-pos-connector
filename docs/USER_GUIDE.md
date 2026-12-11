@@ -69,4 +69,4 @@ Nizi POS Connector runs a local web server on `http://127.0.0.1:9121`.
 
 - The service listens on `127.0.0.1` only; other computers on the network cannot reach it.
 - Every API request needs the installation's API key in the `X-API-Key` header. Copy it from **Settings → Copy Key**, or set your own with **Set Custom Key**.
-- In **Settings → Web Access & CORS Policy**, the **Allowlist** policy lets only the listed websites (and the browser extension) call the API from a browser.
+- In **Settings → Web Access & CORS Policy**, the **Allowlist** policy lets only the listed websites (and the browser extension) call the API from a browser. The supported payment websites are built in, marked as defaults, and updated with each release; sites you add are kept in addition to them.

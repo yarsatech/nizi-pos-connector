@@ -67,6 +67,7 @@ def _snapshot_state(device) -> dict[str, Any]:
         "is_custom_api_key": config.is_custom_api_key,
         "cors_mode": config.cors_mode,
         "cors_allowed_origins": config.cors_allowed_origins,
+        "cors_default_origins": config.default_cors_origins,
         "log_file": str(config.config_dir / "app.log"),
     }
 
@@ -177,7 +178,11 @@ def _dispatch(device, method: str, params: dict[str, Any]) -> Any:
         mode = str(params["mode"])
         origins = [str(x) for x in (params.get("origins") or [])]
         config.set_cors_settings(mode, origins)
-        return {"cors_mode": config.cors_mode, "cors_allowed_origins": config.cors_allowed_origins}
+        return {
+            "cors_mode": config.cors_mode,
+            "cors_allowed_origins": config.cors_allowed_origins,
+            "cors_default_origins": config.default_cors_origins,
+        }
 
     if method == "read_logs":
         n = int(params.get("lines", 80))
